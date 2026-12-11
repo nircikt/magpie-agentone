@@ -143,11 +143,17 @@ function parseJson(text) {
   }
 }
 
-/** 空 choices 不是回答；choices 非空但 message 里没有正文/工具/推理同样不是回答。 */
-function messageHasAnswer(message) {
+/**
+ * 空 choices 不是回答；choices 非空但 message 里没有正文/工具/推理同样不是回答。
+ * AgentOne 的推理字段是 `reasoning_details`（数组，加密块），不是 OpenAI 的
+ * `reasoning_content`：只认后者会把「max_tokens 用完、只有推理没有正文」的合法
+ * 响应判成空壳 502（实测 max_tokens=16 时 content:"" + reasoning_details:[1]）。
+ */
+export function messageHasAnswer(message) {
   if (!message || typeof message !== "object") return false
   if (typeof message.content === "string" && message.content.trim()) return true
   if (typeof message.reasoning_content === "string" && message.reasoning_content.trim()) return true
+  if (Array.isArray(message.reasoning_details) && message.reasoning_details.length > 0) return true
   if (Array.isArray(message.tool_calls) && message.tool_calls.length > 0) return true
   return false
 }

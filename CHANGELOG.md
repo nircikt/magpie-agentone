@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## 1.0.17
+
+第十六轮补充（1.0.16 装机实测 `magpie provider test agentone` 连续两次失败，抓到更深的真缺陷）：
+
+- **`reasoning_details` 没被当成回答（假 502 / 假空流）**：AgentOne 的推理字段是 `reasoning_details`（加密块数组），不是 OpenAI 的 `reasoning_content`。上游在 `max_tokens` 用完时返回 `content: "" + reasoning_details:[1] + finish_reason:"length"` 的**合法截断响应**（实测 `max_tokens=16` 稳定复现），而 `messageHasAnswer` / 流式回答判据只认 `content` 和 `reasoning_content`，于是判成「空壳」折 502、流式判成「无回答」补错误帧 —— 装机实测 `provider test` 直接报 `200 · 上游事件流没有给出任何回答`。现在三条路径（非流式、SSE 折回、流式）都认 `reasoning_details`，且 `contentToSse` / `sseTextToCompletion` 会把它原样带过去。
+- 质量门加了两项静态断言，锁住 `reasoning_details` 与「错误帧必在 [DONE] 之前」。
+
+质量门：**120 个单测 + 69 项静态自查全绿**。
 ## 1.0.16
 
 第十六轮全面自检（两条路径口径矩阵比对，发现 2 项真缺陷并修复）：

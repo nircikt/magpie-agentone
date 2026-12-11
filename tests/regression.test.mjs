@@ -991,3 +991,41 @@ test("流内错误帧原样透传且不再重复补错误", async () => {
   assert.equal((text.match(/upstream_error/g) ?? []).length, 0)
   assert.equal((text.match(/\[DONE\]/g) ?? []).length, 1)
 })
+
+// ── 第十六轮补：AgentOne 的推理字段是 reasoning_details，不是 reasoning_content ──
+
+const REASONING_ONLY_JSON = {
+  id: "x",
+  model: "agent-one-auto",
+  choices: [{ index: 0, message: { role: "assistant", content: "", reasoning_details: [{ type: "reasoning.encrypted", data: "AAA" }] }, finish_reason: "length" }],
+}
+const REASONING_ONLY_SSE =
+  'data: {"choices":[{"index":0,"delta":{"reasoning_details":[{"type":"reasoning.encrypted","data":"AAA"}]},"finish_reason":null}]}\n\n' +
+  'data: {"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}\n\ndata: [DONE]\n\n'
+
+test("只有 reasoning_details 的响应不算空壳（max_tokens 用完的合法截断）", async () => {
+  const res = await normalizeResponse(json(REASONING_ONLY_JSON), { stream: false })
+  assert.equal(res.status, 200)
+  const body = await res.json()
+  assert.equal(body.choices[0].finish_reason, "length")
+})
+
+test("SSE 折非流式时 reasoning_details 被保留而不是判空", async () => {
+  const res = await normalizeResponse(sse(REASONING_ONLY_SSE), { stream: false })
+  assert.equal(res.status, 200)
+  const body = await res.json()
+  assert.equal(body.choices[0].message.reasoning_details.length, 1)
+  assert.equal(body.choices[0].finish_reason, "length")
+})
+
+test("流式只有 reasoning_details 时不补错误帧", async () => {
+  const out = await normalizeResponse(sse(REASONING_ONLY_SSE), { stream: true, idleTimeoutMs: 2000 })
+  const text = await out.text()
+  assert.doesNotMatch(text, /upstream_error/)
+  assert.match(text, /reasoning_details/)
+})
+
+test("合成 SSE 保留 reasoning_details（伪流式路径不丢推理块）", () => {
+  const frames = contentToSse(REASONING_ONLY_JSON)
+  assert.ok(frames.some((f) => Array.isArray(f.choices[0]?.delta?.reasoning_details)))
+})

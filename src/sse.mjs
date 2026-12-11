@@ -22,6 +22,8 @@ export function frameHasAnswer(frame) {
   if (!delta || typeof delta !== "object") return false
   if (typeof delta.content === "string" && delta.content.trim()) return true
   if (typeof delta.reasoning_content === "string" && delta.reasoning_content.trim()) return true
+  // AgentOne 实际用的是 reasoning_details（数组），不是 OpenAI 的 reasoning_content。
+  if (Array.isArray(delta.reasoning_details) && delta.reasoning_details.length > 0) return true
   if (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) return true
   return false
 }
@@ -187,6 +189,9 @@ export function contentToSse(payload, { id, model = MODEL_ID } = {}) {
   }
   const delta = { role: "assistant" }
   if (typeof message.content === "string" && message.content) delta.content = message.content
+  // AgentOne 的推理字段是 reasoning_details（加密块数组）：不搬过去，「只有推理没有正文」
+  // 的合法响应合成后就成了空 delta，会被下面的空回答检查误判。
+  if (Array.isArray(message.reasoning_details) && message.reasoning_details.length) delta.reasoning_details = message.reasoning_details
   if (Array.isArray(message.tool_calls) && message.tool_calls.length) {
     // 流式 delta 的 tool_calls 必须带 index（OpenAI 规范必需字段）：非流式 message 里没有，
     // 直接搬过去宿主的增量累加会错位/丢调用。
@@ -224,6 +229,7 @@ export function sseTextToCompletion(text, { model = MODEL_ID } = {}) {
   let created = 0
   let content = ""
   let reasoning = ""
+  const reasoningDetails = []
   let finish = null
   let usage = null
   let error = null
@@ -250,6 +256,7 @@ export function sseTextToCompletion(text, { model = MODEL_ID } = {}) {
     const delta = choice.delta ?? choice.message ?? {}
     if (typeof delta.content === "string") content += delta.content
     if (typeof delta.reasoning_content === "string") reasoning += delta.reasoning_content
+    if (Array.isArray(delta.reasoning_details) && delta.reasoning_details.length) reasoningDetails.push(...delta.reasoning_details)
     if (choice.finish_reason) finish = choice.finish_reason
     if (Array.isArray(delta.tool_calls)) {
       for (const call of delta.tool_calls) {
@@ -269,10 +276,11 @@ export function sseTextToCompletion(text, { model = MODEL_ID } = {}) {
   if (!sawFrame) return null
   // 中途错误绝不能折成 200 正文：没有正常收尾（finish_reason）就一律按错误上报。
   if (error && !finish) return { error }
-  if (error && !content && !reasoning && tools.size === 0) return { error }
+  if (error && !content && !reasoning && reasoningDetails.length === 0 && tools.size === 0) return { error }
 
   const message = { role: "assistant", content: content || null }
   if (reasoning) message.reasoning_content = reasoning
+  if (reasoningDetails.length) message.reasoning_details = reasoningDetails
   if (tools.size) message.tool_calls = [...tools.entries()].sort((a, b) => a[0] - b[0]).map(([, v]) => v)
 
   // 上游不规范时 "stop"+tool_calls 会让宿主丢掉工具调用：此时强制 "tool_calls"。

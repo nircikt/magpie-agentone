@@ -526,12 +526,25 @@ check("usage 第三参 signal 生效且取消不污染缓存", () => {
 
 check("空壳 message 折 502", () => {
   const relay = read("src/relay.mjs")
+  const sseSrc = read("src/sse.mjs")
   assert(relay.includes("function messageHasAnswer(message)"), "缺少空壳判断")
   assert(relay.includes("typeof message.reasoning_content === \"string\""), "只认正文，推理不算回答")
   assert(relay.includes("Array.isArray(message.tool_calls)"), "只认正文，工具调用不算回答")
+  // AgentOne 的推理字段是 reasoning_details（数组）：漏掉它会把「max_tokens 用完、只有推理」判成空壳。
+  assert(relay.includes("Array.isArray(message.reasoning_details)"), "漏了 AgentOne 的 reasoning_details")
+  assert(sseSrc.includes("Array.isArray(delta.reasoning_details)"), "流式回答判据漏了 reasoning_details")
+  assert(sseSrc.includes("message.reasoning_details = reasoningDetails"), "SSE 折回丢了 reasoning_details")
   assert(relay.includes("上游返回了空回答（choices 非空但 message 没有正文/工具调用/推理）"), "非流式路径没拦空壳")
   assert(relay.includes("上游事件流没有给出任何回答"), "SSE 折回路径没拦空壳")
-  return "正文/推理/工具三形态都算回答"
+  return "正文/推理/工具三形态都算回答（含 reasoning_details）"
+})
+
+check("流式收尾统一补 [DONE] 并拦空流", () => {
+  const sse = read("src/sse.mjs")
+  assert(sse.includes("if (!sawAnswer && !sawError)"), "流式空回答没拦")
+  assert(sse.includes("sawDone = true"), "没有吞掉上游 [DONE]")
+  assert(sse.includes("data: [DONE]\\n\\n"), "收尾没统一补 [DONE]")
+  return "错误帧必在 [DONE] 之前"
 })
 
 check("stop+tool_calls 纠正为 tool_calls", () => {
