@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs"
 import {
   BASE,
   CLIENT_NAME,
+  AUTHORIZE_BUDGET_MS,
   DEVICE_CODE_TIMEOUT_MS,
   DEVICE_INTERVAL_S,
   ICON,
@@ -72,6 +73,9 @@ export const AgentOneProviderPlugin = async (_context = {}, options = {}) => {
       if (session.status === 403) {
         throw new AgentOneError(CODES.PROVIDER_ERROR, "AgentOne 暂时拒绝校验（HTTP 403），token 未失效：请稍后重试")
       }
+      if (session.status === 200) {
+        throw new AgentOneError(CODES.UPSTREAM, "校验响应不完整（HTTP 200 但没有用户信息，可能是网关插页）：token 未失效，请稍后重试")
+      }
       throw new AgentOneError(CODES.UPSTREAM, `校验 token 失败：HTTP ${session.status}`)
     }
     return successRecord(token, session.session, session.user)
@@ -109,7 +113,20 @@ export const AgentOneProviderPlugin = async (_context = {}, options = {}) => {
           type: "oauth",
           label: "浏览器登录",
           async authorize() {
-            const flow = await requestDeviceCode({ fetchImpl, timeout: DEVICE_CODE_TIMEOUT_MS })
+            // authorize 必须秒回：这里唯一允许的网络等待被压到 AUTHORIZE_BUDGET_MS，
+            // 上游黑洞时立刻给可读错误，而不是让登录框挂满 DEVICE_CODE_TIMEOUT_MS。
+            let flow
+            try {
+              flow = await requestDeviceCode({ fetchImpl, timeout: Math.min(DEVICE_CODE_TIMEOUT_MS, AUTHORIZE_BUDGET_MS) })
+            } catch (error) {
+              if (error?.code === CODES.TIMEOUT) {
+                throw new AgentOneError(
+                  CODES.TIMEOUT,
+                  `申请设备码超时（${Math.round(AUTHORIZE_BUDGET_MS / 1000)} 秒）：AgentOne 暂时没有回应，请稍后重试，或改用「session token」登录`
+                )
+              }
+              throw error
+            }
             return {
               url: flow.verificationUriComplete || flow.verificationUri,
               method: "auto",
@@ -132,15 +149,15 @@ export const AgentOneProviderPlugin = async (_context = {}, options = {}) => {
           type: "oauth",
           label: "从本机导入",
           async authorize() {
-            const found = await importLocalToken(localDeps)
+            // 本机导入要跑 PowerShell / security / secret-tool，属于「网络/子进程等待」，
+            // 按契约必须放 callback：authorize 立刻返回，别让登录框等子进程。
             return {
               url: "",
               method: "auto",
               opened: true,
-              instructions: found.token
-                ? `已在本机找到 AgentOne 登录态（${found.source}），正在校验…`
-                : "没有找到本机登录态：请先在这台机器的 AgentOne 客户端里登录一次，或改用「浏览器登录」。",
-              callback: guard(async () => {
+              instructions: "正在这台机器上查找 AgentOne 登录态（凭据管理器 / 钥匙串 / Secret Service）…找到后自动校验并登录。",
+              callback: guard(async (_value, { signal } = {}) => {
+                const found = await importLocalToken({ ...localDeps, signal })
                 if (!found.token) {
                   const detail = (found.notes ?? []).filter(Boolean).slice(-2).join("；")
                   throw new AgentOneError(
@@ -167,30 +184,41 @@ export const AgentOneProviderPlugin = async (_context = {}, options = {}) => {
         if (refreshLocks.has(key)) return refreshLocks.get(key)
 
         const job = (async () => {
+          const controller = new AbortController()
           let budgetTimer
+          const work = (async () => {
+            const found = await importLocalToken({ ...localDeps, signal: controller.signal })
+            if (!found.token) return undefined
+            const session = await verifySession(found.token, { fetchImpl, timeout: REFRESH_VERIFY_TIMEOUT_MS, signal: controller.signal })
+            if (!session.ok) return undefined
+            const who = renewalRecord(found.token, session.session, session.user)
+            const storedUid = typeof auth?.uid === "string" ? auth.uid.trim() : ""
+            const storedAccount = typeof auth?.accountId === "string" ? auth.accountId.trim() : ""
+            if (storedUid && who.uid && storedUid !== who.uid) return undefined
+            if (!storedUid && storedAccount && who.accountId && storedAccount !== who.accountId) return undefined
+            // 同串也要续：better-auth 会滑动延长服务端有效期，沿用旧 expires 会让
+            // 仍然有效的账号在 refreshLead 窗口里被反复续期、最后被判过期。
+            if (found.token === current) {
+              if (!who.expires) return undefined
+              const storedExpires = Number(auth?.expires)
+              if (Number.isFinite(storedExpires) && who.expires <= storedExpires) return undefined
+            }
+            return who
+          })().catch(() => undefined)
+          // 宿主只等 15s：本机读取 + 网络校验必须有总预算，超时保持原凭据。
+          const budget = new Promise((resolve) => {
+            budgetTimer = setTimeout(() => {
+              // 预算到点就掐掉在跑的本机读取/校验，别留孤儿子进程。
+              controller.abort(new Error("refresh budget"))
+              resolve(undefined)
+            }, REFRESH_BUDGET_MS)
+          })
           try {
-            const work = (async () => {
-              const found = await importLocalToken(localDeps)
-              if (!found.token || found.token === current) return undefined
-              const session = await verifySession(found.token, { fetchImpl, timeout: REFRESH_VERIFY_TIMEOUT_MS })
-              if (!session.ok) return undefined
-              const who = renewalRecord(found.token, session.session, session.user)
-              const storedUid = typeof auth?.uid === "string" ? auth.uid.trim() : ""
-              const storedAccount = typeof auth?.accountId === "string" ? auth.accountId.trim() : ""
-              if (storedUid && who.uid && storedUid !== who.uid) return undefined
-              if (!storedUid && storedAccount && who.accountId && storedAccount !== who.accountId) return undefined
-              return who
-            })()
-            // 宿主只等 15s：本机读取 + 网络校验必须有总预算，超时保持原凭据。
-            const budget = new Promise((resolve) => {
-              budgetTimer = setTimeout(() => resolve(undefined), REFRESH_BUDGET_MS)
-            })
             return await Promise.race([work, budget])
-          } catch {
-            return undefined
           } finally {
             clearTimeout(budgetTimer)
-            refreshLocks.delete(key)
+            // 锁要等工作真正收尾再放：否则预算一返回，下一次 refresh 会并发再 spawn 一个子进程。
+            void work.finally(() => refreshLocks.delete(key))
           }
         })()
 

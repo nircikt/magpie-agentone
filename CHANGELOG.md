@@ -1,5 +1,17 @@
 # CHANGELOG
 
+## 1.0.7
+
+第七轮全面自检（这次挖控制面请求的挂死、authorize 的秒回契约、续期语义、取消传导），再修 5 项，其中 1 项会让**登录/额度全部永久挂死**：
+
+- **控制面请求在宿主 fetch 下永久挂死**：`http.request` 的超时只 `controller.abort()`，而宿主的 fetch **吞掉 AbortSignal**（契约明写）—— 于是 `verifySession`（登录校验）、`readCustomerState`（额度）、`requestDeviceCode`（设备码）、`waitForDeviceToken`（换 token）在上游黑洞时全部无限挂住。现在连接与读体都用 `Promise.race` 兜住（resolve 哨兵，不 reject，避免迟到失败变成 unhandledRejection），超时报 timeout 并尽力取消响应体。复现→修复：设备码 authorize `HUNG（>4s 不返回）` → `3001ms 失败：申请设备码超时（3 秒）…`。
+- **「从本机导入」的 authorize 里等子进程**：`authorize()` 直接 `await importLocalToken()`，要跑 PowerShell / security / secret-tool，违反契约「authorize 必须秒回，网络等待放 callback」。现在 authorize 立刻返回，导入与校验都在 callback，并接住 `{signal}`。复现→修复：`authorizeMs 1201` → `authorizeMs 0`。
+- **设备码请求可挂满 8s**：新增 `AUTHORIZE_BUDGET_MS = 3_000`，authorize 里唯一允许的网络等待压到 3 秒，超时给可读错误并提示改用 session token 登录。
+- **200 但正文不是预期 JSON 被判「登录失效」**：`verifySession` 在 `status===200 && !user` 时返回 `unauthorized`，于是一次网关插页/挑战页就把好账号打成「这个 token 已经失效，请重新登录」。按契约只有 401 是登录终局：现在返回 `upstream_error`，登录文案改为「校验响应不完整（HTTP 200 但没有用户信息，可能是网关插页）：token 未失效，请稍后重试」。复现→修复：`reason unauthorized` → `reason upstream_error`。
+- **同串 token 的滑动续期被丢弃 + 预算到点留孤儿**：better-auth 会滑动延长服务端有效期，但 `found.token === current` 直接 `return undefined`，`expires` 一直沿用旧值 —— 账号在 `refreshLead`（6 小时）窗口里被反复续期、最后判过期。现在同串也比有效期，服务端更晚就回写。同时 refresh 预算到点会 `AbortController.abort()` 掐掉在跑的本机读取/校验（信号一路传到 `spawn`，`defaultRun` 收到取消立刻杀子进程），锁改为**等工作真正收尾才放**，避免预算一返回就有第二个 refresh 并发再 spawn 一个 PowerShell。复现→修复：`refresh → undefined（expires 仍 1h）` → `renewed（expires 168h）`；连续两次 refresh 的子进程数 `2` → `1`，孤儿收到 abort。
+
+质量门：**83 个单测 + 56 项静态自查全绿**。
+
 ## 1.0.6
 
 第六轮全面自检（这次挖错误分类的词序、响应正文的读体上限、看门狗的绕过路径、入站 header），再修 5 项，其中 2 项是**永久挂死**：

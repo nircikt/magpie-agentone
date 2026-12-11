@@ -28,7 +28,9 @@ export async function verifySession(token, { fetchImpl = globalThis.fetch, origi
     return { ok: false, status: 403, reason: CODES.PROVIDER_ERROR, session, user }
   }
   if (res.status === 200) {
-    return { ok: false, status: 200, reason: CODES.UNAUTHORIZED, session, user }
+    // 200 但正文不是预期 JSON（网关插页/挑战页/半截响应）不是登录终局：
+    // 只有 401 才能判 token 失效，否则一次插页就把好账号打成「请重新登录」。
+    return { ok: false, status: 200, reason: CODES.UPSTREAM, session, user }
   }
   return { ok: false, status: res.status, reason: CODES.UPSTREAM, session, user }
 }

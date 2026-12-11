@@ -7,10 +7,10 @@ import { isPayloadLine, sseTextToCompletion, sseStreamWithModelFixup, contentToS
 import { normalizeSecret, tokenOf } from "../src/token.mjs"
 import { renewalRecord, verifySession, accountOf } from "../src/session.mjs"
 import { waitForDeviceToken } from "../src/device.mjs"
-import { defaultRun } from "../src/local.mjs"
+import { defaultRun, resetLocalCache } from "../src/local.mjs"
 import { createUsageReader, num, usageFromCustomer } from "../src/usage.mjs"
-import { finiteTimeout } from "../src/http.mjs"
-import { DEVICE_CODE_TIMEOUT_MS, REFRESH_BUDGET_MS, REFRESH_VERIFY_TIMEOUT_MS } from "../src/constants.mjs"
+import { finiteTimeout, request } from "../src/http.mjs"
+import { AUTHORIZE_BUDGET_MS, DEVICE_CODE_TIMEOUT_MS, REFRESH_BUDGET_MS, REFRESH_VERIFY_TIMEOUT_MS } from "../src/constants.mjs"
 import { AgentOneProviderPlugin } from "../index.mjs"
 
 const TOKEN = "A".repeat(32)
@@ -236,10 +236,11 @@ test("http 超时空串/NaN 不会变成 0ms", () => {
   assert.equal(finiteTimeout(12000,8000),12000)
 })
 
-test("authorize 的设备码请求用短超时", () => {
+test("authorize 的设备码请求压在秒回预算内", () => {
   assert.ok(DEVICE_CODE_TIMEOUT_MS<=8000)
+  assert.ok(AUTHORIZE_BUDGET_MS<=3000)
   const source=readFileSync(new URL("../index.mjs",import.meta.url),"utf8")
-  assert.match(source,/requestDeviceCode\(\{ fetchImpl, timeout: DEVICE_CODE_TIMEOUT_MS \}\)/)
+  assert.match(source,/requestDeviceCode\(\{ fetchImpl, timeout: Math\.min\(DEVICE_CODE_TIMEOUT_MS, AUTHORIZE_BUDGET_MS\) \}\)/)
 })
 
 test("config 给老条目补模型", async () => {
@@ -510,4 +511,114 @@ test("入站非法 header 值不炸整个请求", async () => {
   const relay=createRelay({token:TOKEN,fetchImpl:async()=>new Response("{}",{status:200,headers:{"content-type":"application/json"}})})
   const res=await relay(CHAT,{method:"POST",body:chatBody,headers:{"x-trace":"bad\nvalue"}})
   assert.equal(res.status,200)
+})
+
+// ── 第七轮：控制面请求的挂死 / authorize 秒回 / 续期语义 ──────────────────
+
+test("宿主 fetch 吞 AbortSignal 时控制面请求也有截止时间", async () => {
+  // 契约明写宿主吞信号：只 abort 不 race 就会永久挂死（登录框、额度刷新全卡住）。
+  const out=await Promise.race([
+    request("https://www.agent-one.dev/api/auth/get-session",{fetchImpl:()=>new Promise(()=>{}),timeout:1000}).then(()=>"resolved",(e)=>e.code),
+    sleep(2500).then(()=>"HUNG"),
+  ])
+  assert.notEqual(out,"HUNG")
+  assert.equal(out,CODES.TIMEOUT)
+})
+
+test("控制面响应头到了但正文不来也超时", async () => {
+  const out=await Promise.race([
+    request("https://www.agent-one.dev/api/auth/get-session",{fetchImpl:async()=>new Response(neverBody(),{status:200}),timeout:1000}).then(()=>"resolved",(e)=>e.code),
+    sleep(2500).then(()=>"HUNG"),
+  ])
+  assert.equal(out,CODES.TIMEOUT)
+})
+
+test("控制面超时不会留下 unhandledRejection", async () => {
+  const seen=[]
+  const onUnhandled=(reason)=>seen.push(String(reason?.message??reason))
+  process.on("unhandledRejection",onUnhandled)
+  try{
+    await request("https://www.agent-one.dev/api/auth/get-session",{
+      fetchImpl:()=>new Promise((_,reject)=>setTimeout(()=>reject(new Error("late-abort")),1200)),timeout:1000,
+    }).catch(()=>{})
+    await sleep(600)
+    await new Promise((r)=>setImmediate(r))
+  } finally { process.off("unhandledRejection",onUnhandled) }
+  assert.deepEqual(seen,[])
+})
+
+test("从本机导入的 authorize 秒回，子进程等待放 callback", async () => {
+  resetLocalCache()
+  const plugin=await AgentOneProviderPlugin({},{
+    platform:"win32",env:{},home:"C:/nonexistent",
+    run:async()=>{await sleep(600);return {code:0,stdout:"",stderr:""}},
+    fetch:async()=>new Response("{}",{status:200}),
+  })
+  const method=plugin.auth.methods.find((m)=>m.label==="从本机导入")
+  const t=Date.now()
+  const flow=await method.authorize()
+  assert.ok(Date.now()-t<200,"authorize 不该等子进程")
+  assert.equal(flow.opened,true)
+  const out=await flow.callback("",{})
+  assert.equal(out.type,"failed")
+})
+
+test("本机导入的取消信号一路传到子进程", async () => {
+  const controller=new AbortController()
+  const seen=[]
+  resetLocalCache()
+  const plugin=await AgentOneProviderPlugin({},{
+    platform:"win32",env:{},home:"C:/nonexistent",
+    run:async(file,args,opts={})=>{seen.push(opts.signal);controller.abort(new Error("stop"));return {code:-3,stdout:"",stderr:""}},
+    fetch:async()=>new Response("{}",{status:200}),
+  })
+  const method=plugin.auth.methods.find((m)=>m.label==="从本机导入")
+  const flow=await method.authorize()
+  await flow.callback("",{signal:controller.signal})
+  assert.ok(seen.length>=1)
+  assert.equal(seen[0],controller.signal)
+})
+
+test("defaultRun 收到取消就杀子进程", async () => {
+  const controller=new AbortController()
+  const node=process.execPath
+  const job=defaultRun(node,["-e","setTimeout(()=>{},20000)"],{signal:controller.signal,timeout:20000})
+  setTimeout(()=>controller.abort(new Error("stop")),150)
+  const t=Date.now()
+  const out=await Promise.race([job,sleep(4000).then(()=>"HUNG")])
+  assert.notEqual(out,"HUNG")
+  assert.equal(out.code,-3)
+  assert.ok(Date.now()-t<3000,"取消后应立刻收尾")
+})
+
+test("同串 token 但服务端滑动续期：回写更晚的 expires", async () => {
+  const far=Date.now()+7*86400000
+  resetLocalCache()
+  const plugin=await AgentOneProviderPlugin({},{
+    platform:"win32",env:{},home:"C:/nonexistent",
+    run:async()=>({code:0,stdout:`agent-one-web-auth-token.dev.agent-one|${Buffer.from(TOKEN,"utf16le").toString("base64")}`,stderr:""}),
+    fetch:async()=>new Response(JSON.stringify({user:{id:"u1",email:"u@example.com"},session:{expiresAt:new Date(far).toISOString()}}),{status:200,headers:{"content-type":"application/json"}}),
+  })
+  const out=await plugin.auth.refresh({access:TOKEN,uid:"u1",expires:Date.now()+3600000})
+  assert.ok(out,"同串也要续，否则有效账号会被判过期")
+  assert.equal(out.access,TOKEN)
+  assert.ok(out.expires>Date.now()+6*86400000)
+})
+
+test("同串且有效期没变晚：不写回", async () => {
+  const soon=Date.now()+1800000
+  resetLocalCache()
+  const plugin=await AgentOneProviderPlugin({},{
+    platform:"win32",env:{},home:"C:/nonexistent",
+    run:async()=>({code:0,stdout:`agent-one-web-auth-token.dev.agent-one|${Buffer.from(TOKEN,"utf16le").toString("base64")}`,stderr:""}),
+    fetch:async()=>new Response(JSON.stringify({user:{id:"u1"},session:{expiresAt:new Date(soon).toISOString()}}),{status:200,headers:{"content-type":"application/json"}}),
+  })
+  assert.equal(await plugin.auth.refresh({access:TOKEN,uid:"u1",expires:Date.now()+3600000}),undefined)
+})
+
+test("refresh 预算到点掐掉在跑的读取，锁等工作收尾才放", async () => {
+  const src=readFileSync(new URL("../index.mjs",import.meta.url),"utf8")
+  assert.match(src,/controller\.abort\(new Error\("refresh budget"\)\)/)
+  assert.match(src,/void work\.finally\(\(\) => refreshLocks\.delete\(key\)\)/)
+  assert.match(src,/signal: controller\.signal/)
 })

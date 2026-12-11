@@ -63,12 +63,13 @@ test("登录成功记录：无伪 refresh 字段", () => {
   assert.deepEqual(accountOf({ user, session }).accountId, "a@b.c")
 })
 
-test("get-session 200+null / 401 都判失效", async () => {
+test("get-session 只有 401 判失效；200+空体是上游异常", async () => {
   const token = "A".repeat(32)
   const nullFetch = fakeFetch(() => jsonResponse(null))
   const result = await verifySession(token, { fetchImpl: nullFetch })
   assert.equal(result.ok, false)
-  assert.equal(result.reason, "unauthorized")
+  // 200 但没有用户信息（网关插页/挑战页）不是登录终局，不能把好账号打成「请重新登录」。
+  assert.equal(result.reason, "upstream_error")
 
   const unauthorized = await verifySession(token, { fetchImpl: fakeFetch(() => jsonResponse({ error: "no" }, 401)) })
   assert.equal(unauthorized.reason, "unauthorized")

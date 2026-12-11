@@ -180,8 +180,8 @@ check("额度词不误吃限流文案", () => {
 check("authorize 秒回（设备码短超时）", () => {
   const constants = read("src/constants.mjs")
   assert(/DEVICE_CODE_TIMEOUT_MS = [1-8]_?000/.test(constants), "设备码超时过长，登录框会卡住")
-  assert(read("index.mjs").includes("timeout: DEVICE_CODE_TIMEOUT_MS"), "authorize 没用短超时")
-  return "DEVICE_CODE_TIMEOUT_MS ≤ 8s"
+  assert(read("index.mjs").includes("timeout: Math.min(DEVICE_CODE_TIMEOUT_MS, AUTHORIZE_BUDGET_MS)"), "authorize 没用短超时")
+  return "DEVICE_CODE_TIMEOUT_MS ≤ 8s，实际压到 3s"
 })
 
 check("超时数值有兜底", () => {
@@ -389,6 +389,52 @@ check("package.json files 覆盖全部实现", () => {
     assert(pkg.files.includes(name), `files 缺 ${name}`)
   }
   return pkg.files.join(", ")
+})
+
+check("控制面请求用 race 兜住吞信号的 fetch", () => {
+  const source = read("src/http.mjs")
+  assert(source.includes("const TIMED_OUT = Symbol"), "缺超时哨兵")
+  assert((source.match(/await Promise\.race\(\[(?:pending|reading), deadline\]\)/g) ?? []).length === 2, "连接与读体都要 race")
+  assert(source.includes("Promise.resolve(pending).catch(() => {})"), "迟到的 fetch 失败没接住")
+  assert(source.includes("Promise.resolve(res.body?.cancel?.()).catch(() => {})"), "cancel 的拒绝没接住")
+  return "连接 + 读体双 race"
+})
+
+check("authorize 秒回：本机导入不在 authorize 里跑子进程", () => {
+  const source = read("index.mjs")
+  const local = source.slice(source.indexOf('label: "从本机导入"'), source.indexOf('label: "session token"'))
+  const authorize = local.slice(local.indexOf("async authorize()"), local.indexOf("callback: guard"))
+  assert(!authorize.includes("importLocalToken"), "本机导入仍在 authorize 里等子进程")
+  assert(local.includes("importLocalToken({ ...localDeps, signal })"), "callback 未接住取消信号")
+  return "子进程等待在 callback"
+})
+
+check("设备码请求压在秒回预算内", () => {
+  const source = read("index.mjs")
+  const constants = read("src/constants.mjs")
+  assert(/AUTHORIZE_BUDGET_MS = 3_000/.test(constants), "authorize 预算不是 3s")
+  assert(source.includes("Math.min(DEVICE_CODE_TIMEOUT_MS, AUTHORIZE_BUDGET_MS)"), "设备码请求没压预算")
+  return "≤3s + 可读超时"
+})
+
+check("只有 401 判登录失效（200 空体不算）", () => {
+  const source = read("src/session.mjs")
+  const tail = source.slice(source.indexOf("if (res.status === 200) {", source.indexOf("if (res.status === 403)")))
+  assert(tail.includes("CODES.UPSTREAM"), "200 空体仍被判 unauthorized")
+  assert(read("index.mjs").includes("校验响应不完整（HTTP 200"), "登录失败文案没区分插页")
+  return "200 空体 → upstream"
+})
+
+check("续期：同串滑动延长要回写，预算到点掐孤儿", () => {
+  const source = read("index.mjs")
+  assert(source.includes("if (found.token === current) {"), "同串直接放弃续期")
+  assert(source.includes("who.expires <= storedExpires"), "没比较有效期就回写")
+  assert(source.includes('controller.abort(new Error("refresh budget"))'), "预算到点没掐在跑的读取")
+  assert(source.includes("void work.finally(() => refreshLocks.delete(key))"), "锁没等工作收尾")
+  const local = read("src/local.mjs")
+  assert(local.includes("signal?.addEventListener?.(\"abort\", onAbort, { once: true })"), "子进程不随取消收尾")
+  assert(local.includes("const exec = (file, args, opts = {}) => baseRun(file, args, { signal, ...opts })"), "取消信号没传给 run")
+  return "同串续期 + 取消传导"
 })
 
 let passed = 0

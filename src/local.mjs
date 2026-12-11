@@ -18,10 +18,15 @@ export function targetsOf(services = SECRET_SERVICES, keys = SECRET_KEYS) {
   return out
 }
 
-export function defaultRun(file, args = [], { env = process.env, timeout = RUN_TIMEOUT_MS, input } = {}) {
+export function defaultRun(file, args = [], { env = process.env, timeout = RUN_TIMEOUT_MS, input, signal } = {}) {
   return import("node:child_process").then(
     ({ spawn }) =>
       new Promise((resolve) => {
+        // 调用方已取消（refresh 预算到点）就别再 spawn 一个孤儿进程。
+        if (signal?.aborted) {
+          resolve({ code: -3, stdout: "", stderr: "aborted", aborted: true })
+          return
+        }
         let child
         try {
           child = spawn(file, args, { env, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] })
@@ -32,10 +37,17 @@ export function defaultRun(file, args = [], { env = process.env, timeout = RUN_T
         let stdout = ""
         let stderr = ""
         let settled = false
+        const onAbort = () => {
+          try {
+            child.kill()
+          } catch {}
+          finish(-3)
+        }
         const finish = (code, missing = false) => {
           if (settled) return
           settled = true
           clearTimeout(timer)
+          signal?.removeEventListener?.("abort", onAbort)
           resolve({ code: typeof code === "number" ? code : -1, stdout, stderr, ...(missing ? { missing: true } : {}) })
         }
         // Math.max(1000, NaN) 还是 NaN，setTimeout 会当成 1ms 立刻杀掉子进程。
@@ -45,6 +57,7 @@ export function defaultRun(file, args = [], { env = process.env, timeout = RUN_T
           } catch {}
           finish(-2)
         }, finiteTimeout(timeout, RUN_TIMEOUT_MS))
+        signal?.addEventListener?.("abort", onAbort, { once: true })
         child.stdout?.setEncoding?.("utf8")
         child.stderr?.setEncoding?.("utf8")
         child.stdout?.on("data", (chunk) => {
@@ -74,9 +87,13 @@ export async function importLocalToken({
   timeout = RUN_TIMEOUT_MS,
   now = () => Date.now(),
   windowsCache = true,
+  signal,
 } = {}) {
-  const exec = run ?? ((file, args, opts) => defaultRun(file, args, { env, timeout, ...opts }))
+  const baseRun = run ?? ((file, args, opts) => defaultRun(file, args, { env, timeout, ...opts }))
+  // 取消信号要一路传到子进程：否则 refresh 预算到点后孤儿 PowerShell 还在跑。
+  const exec = (file, args, opts = {}) => baseRun(file, args, { signal, ...opts })
   const notes = []
+  if (signal?.aborted) return { token: "", source: "", key: "", service: "", notes: ["已取消本机导入"] }
 
   const fromEnv = normalizeSecret(env[ENV_TOKEN])
   if (looksLikeToken(fromEnv)) return { token: fromEnv, source: ENV_TOKEN, key: "", service: "", notes }

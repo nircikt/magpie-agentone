@@ -24,6 +24,8 @@ export const REQUEST_TIMEOUT_MS = 20_000
 export const USAGE_TIMEOUT_MS = 8_000
 /** authorize() 必须秒回：申请设备码单独给短超时，别让登录框卡在上游故障上。 */
 export const DEVICE_CODE_TIMEOUT_MS = 8_000
+/** authorize() 里唯一允许的网络等待上限：超了立刻给可读错误，不让登录步骤挂住。 */
+export const AUTHORIZE_BUDGET_MS = 3_000
 /** 聊天请求的「连接 + 首字节」上限：SSE 看门狗只在响应头到达后才起作用。 */
 export const CONNECT_TIMEOUT_MS = 45_000
 export const DEVICE_TTL_MS = 1_800_000

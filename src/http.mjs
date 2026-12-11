@@ -45,15 +45,23 @@ export async function request(url, options = {}) {
   }
 }
 
+const TIMED_OUT = Symbol("agentone-request-timeout")
+
 async function once(url, { method, body, token, headers, timeout, fetchImpl, signal }) {
   const controller = new AbortController()
   // 空串/NaN/0 都不能变成 setTimeout(NaN)=0 —— 那会让请求刚发出就被自己掐断。
   const ms = finiteTimeout(timeout, REQUEST_TIMEOUT_MS)
   let timedOut = false
-  const timer = setTimeout(() => {
-    timedOut = true
-    controller.abort(new Error("timeout"))
-  }, ms)
+  let timer
+  // 宿主的 fetch 会吞掉 AbortSignal（契约明写）：只 abort 不 race，请求就会永久挂死。
+  // 用「resolve 一个哨兵」而不是 reject：竞态胜出后这个 promise 不会变成 unhandledRejection。
+  const deadline = new Promise((resolve) => {
+    timer = setTimeout(() => {
+      timedOut = true
+      controller.abort(new Error("timeout"))
+      resolve(TIMED_OUT)
+    }, ms)
+  })
   const onAbort = () => controller.abort(signal?.reason ?? new Error("aborted"))
   if (signal) {
     if (signal.aborted) onAbort()
@@ -63,7 +71,7 @@ async function once(url, { method, body, token, headers, timeout, fetchImpl, sig
   let res
   let text = ""
   try {
-    res = await fetchImpl(url, {
+    const pending = fetchImpl(url, {
       method,
       headers: {
         ...jsonHeaders(),
@@ -74,13 +82,29 @@ async function once(url, { method, body, token, headers, timeout, fetchImpl, sig
       body: body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body),
       signal: controller.signal,
     })
-    text = await safeText(res)
+    // 超时胜出后，迟到的 fetch 失败不能变成 unhandledRejection 把宿主带走。
+    Promise.resolve(pending).catch(() => {})
+    res = await Promise.race([pending, deadline])
+    if (res === TIMED_OUT) {
+      throw new AgentOneError(CODES.TIMEOUT, `请求 ${shortUrl(url)} 超时（${Math.round(ms / 1000)}s）`)
+    }
+    const reading = safeText(res)
+    text = await Promise.race([reading, deadline])
+    if (text === TIMED_OUT) {
+      // body 已被 text() 锁住时 cancel() 返回的是「拒绝的 promise」，不是同步抛：
+      // 不接住就会变成 unhandledRejection 把宿主带走。
+      try {
+        Promise.resolve(res.body?.cancel?.()).catch(() => {})
+      } catch {}
+      throw new AgentOneError(CODES.TIMEOUT, `请求 ${shortUrl(url)} 的响应体超时（${Math.round(ms / 1000)}s）`)
+    }
     if (text === null) {
       // 响应体读失败（连接中断）不能当成「200 + 空体」：那会让校验把账号误判成登录失效。
       throw new AgentOneError(CODES.NETWORK, `请求 ${shortUrl(url)} 的响应体读取失败`)
     }
   } catch (error) {
     if (signal?.aborted) throw error
+    if (error?.code === CODES.TIMEOUT) throw error
     if (timedOut) {
       throw new AgentOneError(CODES.TIMEOUT, `请求 ${shortUrl(url)} 超时（${Math.round(ms / 1000)}s）`, { cause: error })
     }
