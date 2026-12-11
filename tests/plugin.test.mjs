@@ -212,7 +212,7 @@ test("插件装配：六个钩子齐全 / config 未登录给静态模型 / 只�
   assert.equal(typeof plugin.config, "function")
   assert.equal(typeof plugin.auth.methods[0].authorize, "function")
   assert.equal(typeof plugin.auth.refresh, "function")
-  assert.equal(typeof plugin.auth.loader, "object")
+  assert.equal(typeof plugin.auth.loader, "function")
   assert.equal(typeof plugin.auth.usage, "function")
   assert.equal(typeof plugin.provider.models, "function")
 
