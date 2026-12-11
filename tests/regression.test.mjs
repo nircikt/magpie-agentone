@@ -759,3 +759,42 @@ test("额度周期结束时间是 epoch 也要给出重置时间", () => {
   assert.equal(none.until,undefined)
   assert.equal(none.windows[0].resetsAt,undefined)
 })
+
+// ── 第十一轮：usage 第三参 signal ──────────────────────────────────────
+
+test("宿主已取消时 usage 不再打上游", async () => {
+  let calls=0
+  const plugin=await AgentOneProviderPlugin({},{fetch:async()=>{calls+=1;return new Response("{}",{status:200})}})
+  const controller=new AbortController()
+  controller.abort(new Error("host gave up"))
+  const out=await plugin.auth.usage(async()=>({access:"t".repeat(32)}),{}, {signal:controller.signal})
+  assert.equal(calls,0)
+  assert.deepEqual(out.windows,[])
+  assert.equal(out.signIn,"kept")
+})
+
+test("usage 把取消信号传到额度请求", async () => {
+  const seen=[]
+  const plugin=await AgentOneProviderPlugin({},{fetch:async(url,init)=>{seen.push(init?.signal);return new Response(JSON.stringify({active_meters:[{credited_units:100,consumed_units:1}]}),{status:200,headers:{"content-type":"application/json"}})}})
+  const controller=new AbortController()
+  const out=await plugin.auth.usage(async()=>({access:"u".repeat(32)}),{}, {signal:controller.signal})
+  assert.equal(seen.length,1)
+  assert.ok(seen[0] && typeof seen[0].aborted==="boolean")
+  assert.equal(out.windows.length,1)
+})
+
+test("被取消的额度读取不写失败缓存", async () => {
+  const controller=new AbortController()
+  let calls=0
+  const readUsage=createUsageReader({signal:controller.signal,fetchImpl:async()=>{
+    calls+=1
+    if (calls===1) { controller.abort(new Error("host gave up")); throw new Error("aborted") }
+    return new Response(JSON.stringify({active_meters:[{credited_units:100,consumed_units:8.5}]}),{status:200,headers:{"content-type":"application/json"}})
+  }})
+  const first=await readUsage("v".repeat(32),{signal:controller.signal})
+  assert.equal(first.error,undefined)
+  const second=await readUsage("v".repeat(32),{signal:new AbortController().signal})
+  assert.equal(calls,2)
+  assert.equal(second.error,undefined)
+  assert.equal(second.windows.length,1)
+})

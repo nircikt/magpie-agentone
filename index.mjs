@@ -237,7 +237,10 @@ export const AgentOneProviderPlugin = async (_context = {}, options = {}) => {
         }
       },
 
-      async usage(getAuth) {
+      async usage(getAuth, _provider, opts = {}) {
+        // 契约第三参 {signal,printOnly,asked}：signal 是宿主的取消，必须一路传到额度请求。
+        const signal = opts?.signal
+        if (signal?.aborted) return { windows: [], signIn: "kept" }
         let auth
         try {
           auth = await getAuth()
@@ -246,7 +249,7 @@ export const AgentOneProviderPlugin = async (_context = {}, options = {}) => {
         }
         const token = tokenOf(auth)
         if (!token) return { windows: [], error: "没有登录态", signIn: "kept" }
-        return readUsage(token)
+        return readUsage(token, { signal })
       },
     },
 

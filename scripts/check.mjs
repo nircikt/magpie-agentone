@@ -508,6 +508,16 @@ check("额度周期 epoch 也要出重置时间", () => {
   return "数字/数字串/ISO 三形态"
 })
 
+check("usage 第三参 signal 生效且取消不污染缓存", () => {
+  const entry = read("index.mjs")
+  assert(entry.includes("async usage(getAuth, _provider, opts = {})"), "usage 没收第三参")
+  assert(entry.includes("return readUsage(token, { signal })"), "取消信号没传给 readUsage")
+  const source = read("src/usage.mjs")
+  assert(source.includes("const active = callSignal ?? signal"), "readUsage 不接受逐次信号")
+  assert(source.includes("if (active?.aborted) return { windows: [], signIn: \"kept\" }"), "取消仍写失败缓存")
+  return "第三参 + 取消不缓存"
+})
+
 let passed = 0
 for (const item of checks) {
   console.log(`${item.ok ? "✔" : "✖"} ${item.name} —— ${item.detail}`)

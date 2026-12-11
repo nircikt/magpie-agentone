@@ -156,8 +156,11 @@ export function createUsageReader({
     return now() - hit.at < hit.ttl ? hit.result : null
   }
 
-  return async function readUsage(token) {
+  return async function readUsage(token, { signal: callSignal } = {}) {
     if (!token) return { windows: [], error: "没有登录态", signIn: "kept" }
+    // 宿主第三参带的取消信号必须生效：已经放弃的额度读取不该再打上游。
+    const active = callSignal ?? signal
+    if (active?.aborted) return { windows: [], signIn: "kept" }
     const hit = fresh(token)
     if (hit) return hit
     if (inflight.has(token)) return inflight.get(token)
@@ -165,7 +168,7 @@ export function createUsageReader({
     const job = (async () => {
       let result
       try {
-        const res = await readCustomerState(token, { fetchImpl, origin, signal, timeout })
+        const res = await readCustomerState(token, { fetchImpl, origin, signal: active, timeout })
         // 只有 401 才是登录终局；403（额度接口权限/风控）按契约保持 kept，别打死账号。
         if (res.status === 401) {
           result = { windows: [], error: "AgentOne 登录已失效，请重新登录", signIn: "expired" }
@@ -186,6 +189,8 @@ export function createUsageReader({
         remember(token, result, true)
         return result
       } catch (error) {
+        // 被取消不是「读取失败」：写进失败缓存会让接下来 ttlFailure 内的正常读取拿到假错误。
+        if (active?.aborted) return { windows: [], signIn: "kept" }
         result = { windows: [], error: `读取额度失败：${errorText(error)}`, signIn: "kept" }
         remember(token, result, false)
         return result

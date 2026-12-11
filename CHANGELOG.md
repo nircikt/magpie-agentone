@@ -1,5 +1,16 @@
 # CHANGELOG
 
+## 1.0.11
+
+第十一轮全面自检（对照官方契约逐钩子核对第三参与取消语义），修 2 项：
+
+- **usage 忽略宿主第三参的取消信号**：契约里 `usage(getAuth, provider, {signal,printOnly,asked}?)` 的 `signal` 是宿主的取消，而插件的 `usage(getAuth)` 只接一个参数 —— 宿主已经放弃这次额度读取，插件仍然照打上游，请求还会跑完（GET 甚至会自动重试一次）。现在第三参的 signal 一路传到额度请求，已取消时直接返回空窗口不打网络。复现→修复（宿主 signal 已 aborted）：上游调用 `1 次` → `0 次`。
+- **被取消的额度读取污染失败缓存**：取消导致的异常被当成「读取失败」写进 5 秒失败缓存，接下来正常的额度读取直接拿到同一条假错误，且**不再访问上游**。这与 1.0.9 修的本机导入 miss 缓存是同一类问题。现在取消不写缓存。复现→修复（装机 1.0.10 对照工作树）：`{upstreamCalls:1, firstError:"读取额度失败：aborted", secondError:"读取额度失败：aborted", secondWindows:0}` → `{upstreamCalls:2, firstError:null, secondError:null, secondWindows:1}`。
+
+另外按契约复核未见缺陷：`loader` 每账号一次、登录变化后重跑（闭包持 token 正确）；`refresh` 返回字段合并旧账号；`callback` 返回字段在顶层；`usage` 成功读取不带 signIn/error（可清 lapsed 标记），失败一律 `signIn:"kept"`，只有 401 才 `expired`；静态模型未登录也在。`printOnly` 语义官方正文未展开，本轮不臆测改动。
+
+质量门：**98 个单测 + 66 项静态自查全绿**。
+
 ## 1.0.10
 
 第十轮全面自检（模型名归一、额度周期时间解析），修 2 项：
