@@ -5,10 +5,14 @@ function jsonHeaders() {
   return { accept: "application/json" }
 }
 
+// setTimeout 的 delay 超过 2^31-1 ms 会溢出成 1ms：超大超时等于「刚发出就自杀」
+// （实测 timeout:1e10 → TimeoutOverflowWarning + 3ms 超时）。上下限都要兜。
+const MAX_TIMEOUT_MS = 2_147_483_647
+
 export function finiteTimeout(value, fallback) {
   const parsed = Number(value)
-  if (!Number.isFinite(parsed) || parsed <= 0) return Math.max(1_000, fallback)
-  return Math.max(1_000, parsed)
+  if (!Number.isFinite(parsed) || parsed <= 0) return Math.min(MAX_TIMEOUT_MS, Math.max(1_000, fallback))
+  return Math.min(MAX_TIMEOUT_MS, Math.max(1_000, parsed))
 }
 
 export async function request(url, options = {}) {

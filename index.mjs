@@ -249,7 +249,9 @@ export const AgentOneProviderPlugin = async (_context = {}, options = {}) => {
         }
         const token = tokenOf(auth)
         if (!token) return { windows: [], error: "没有登录态", signIn: "kept" }
-        return readUsage(token, { signal })
+        // asked / printOnly 表示用户主动点的刷新：那种不吃缓存（与 musicbuddy 同口径）。
+        const force = opts?.asked === true || opts?.printOnly === true
+        return readUsage(token, { signal, force })
       },
     },
 

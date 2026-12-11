@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## 1.0.21
+
+第二十轮自检修复 2 项（均有修复前/后数据）：
+
+- **用户主动刷新额度仍吃 60s 缓存**：usage 钩子忽略契约第三参的 `asked`/`printOnly`（用户点刷新），60s 内点刷新拿到的还是旧余额（实测上游已变仍返回缓存值、上游只被打 1 次）。现在 `asked===true || printOnly===true` 传 `force` 绕过缓存（在途请求仍合流不双打），普通周期读取照旧吃缓存。
+- **超大 timeout 溢出成 1ms 自杀**：`finiteTimeout` 只兜下限，`timeout:1e10` 超过 setTimeout 的 2^31-1 ms 上限被 Node 溢出成 1ms（实测 TimeoutOverflowWarning + 3ms 超时）。现在上下限都兜：clamp 到 [1000, 2147483647]，fallback 同样受限。
+- 质量门加到 **135 个单测 + 73 项静态自查**。
+
 ## 1.0.20
 
 第十九轮自检修复 2 项（模糊测试取证，均有修复前/后数据）：

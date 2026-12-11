@@ -1161,3 +1161,54 @@ test("合法 tool_call（有 id+name）折叠仍 200 且 finish=tool_calls", asy
   assert.equal(body.choices[0].message.tool_calls[0].function.name, "get_weather")
   assert.equal(body.choices[0].finish_reason, "tool_calls")
 })
+
+// ── 第二十轮：主动刷新不吃缓存 / 超大 timeout 溢出 ──────────────────────
+
+test("force（asked/printOnly）绕过额度缓存，普通读取仍吃缓存", async () => {
+  let calls = 0
+  let balance = 10
+  const fetchImpl = async () => {
+    calls++
+    return json({ name: "n", active_subscriptions: [], active_meters: [{ consumed_units: 100 - balance, credited_units: 100, balance }] })
+  }
+  const read = createUsageReader({ fetchImpl, now: () => 1_000_000 })
+  const token = "T".repeat(32)
+  const r1 = await read(token)
+  balance = 5
+  const cached = await read(token)
+  assert.equal(cached.windows[0].display, r1.windows[0].display)
+  assert.equal(calls, 1)
+  const forced = await read(token, { force: true })
+  assert.equal(forced.windows[0].display, "95 / 100 credits")
+  assert.equal(calls, 2)
+})
+
+test("usage 钩子把 asked/printOnly 传成 force", async () => {
+  let calls = 0
+  const plugin = await AgentOneProviderPlugin({}, {
+    fetch: async (url) => {
+      if (String(url).includes("customer/state")) {
+        calls++
+        return json({ name: "n", active_subscriptions: [], active_meters: [{ consumed_units: calls, credited_units: 100, balance: 100 - calls }] })
+      }
+      return json({})
+    },
+    now: () => 1_000_000,
+  })
+  const getAuth = async () => ({ access: "T".repeat(32) })
+  await plugin.auth.usage(getAuth, "agentone", {})
+  await plugin.auth.usage(getAuth, "agentone", { asked: true })
+  await plugin.auth.usage(getAuth, "agentone", { printOnly: true })
+  assert.equal(calls, 3)
+})
+
+test("超大 timeout 不再溢出成 1ms 自杀", async () => {
+  assert.equal(finiteTimeout(1e10, 20_000), 2_147_483_647)
+  assert.equal(finiteTimeout(NaN, 1e10), 2_147_483_647)
+  assert.equal(finiteTimeout(500, 20_000), 1_000)
+  const res = await request("https://example.invalid/x", {
+    timeout: 1e10,
+    fetchImpl: async () => new Promise((r) => setTimeout(() => r(new Response("{}", { status: 200 })), 50)),
+  })
+  assert.equal(res.status, 200)
+})

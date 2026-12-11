@@ -517,7 +517,7 @@ check("额度周期 epoch 也要出重置时间", () => {
 check("usage 第三参 signal 生效且取消不污染缓存", () => {
   const entry = read("index.mjs")
   assert(entry.includes("async usage(getAuth, _provider, opts = {})"), "usage 没收第三参")
-  assert(entry.includes("return readUsage(token, { signal })"), "取消信号没传给 readUsage")
+  assert(entry.includes("return readUsage(token, { signal, force })"), "取消信号没传给 readUsage")
   const source = read("src/usage.mjs")
   assert(source.includes("const active = callSignal ?? signal"), "readUsage 不接受逐次信号")
   assert(source.includes("if (active?.aborted) return { windows: [], signIn: \"kept\" }"), "取消仍写失败缓存")
@@ -555,6 +555,18 @@ check("stop+tool_calls 纠正为 tool_calls", () => {
   assert(sse.includes('return line.replace(/"finish_reason"\\s*:\\s*"stop"/'), "纠正不是定点替换，可能破坏上游帧")
   assert(sse.includes("if (!withTools) return line"), "纯文本帧被误改")
   return "合成/折叠/透传三条路径都纠正"
+})
+
+check("主动刷新不吃缓存 / 超大 timeout 不溢出", () => {
+  const usage = read("src/usage.mjs")
+  const index = read("index.mjs")
+  const http = read("src/http.mjs")
+  assert(usage.includes("force = false"), "readUsage 没有 force 入口")
+  assert(usage.includes("if (!force) {"), "force 仍吃缓存")
+  assert(index.includes("opts?.asked === true || opts?.printOnly === true"), "usage 钩子没把 asked/printOnly 当主动刷新")
+  assert(index.includes("readUsage(token, { signal, force })"), "force 没传进 readUsage")
+  assert(http.includes("2_147_483_647"), "finiteTimeout 没有 setTimeout 32 位上限")
+  return "asked/printOnly 绕缓存、timeout 上下限都兜住"
 })
 
 check("畸形 choices / 残缺 tool_call 不冒充回答", () => {

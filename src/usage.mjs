@@ -157,13 +157,17 @@ export function createUsageReader({
     return now() - hit.at < hit.ttl ? hit.result : null
   }
 
-  return async function readUsage(token, { signal: callSignal } = {}) {
+  return async function readUsage(token, { signal: callSignal, force = false } = {}) {
     if (!token) return { windows: [], error: "没有登录态", signIn: "kept" }
     // 宿主第三参带的取消信号必须生效：已经放弃的额度读取不该再打上游。
     const active = callSignal ?? signal
     if (active?.aborted) return { windows: [], signIn: "kept" }
-    const hit = fresh(token)
-    if (hit) return hit
+    // asked/printOnly（用户主动点刷新）不吃缓存：否则 60s 内点刷新拿到的还是旧余额。
+    if (!force) {
+      const hit = fresh(token)
+      if (hit) return hit
+    }
+    // 在途请求仍然合流：并发刷新不该双打上游。
     if (inflight.has(token)) return inflight.get(token)
 
     const job = (async () => {
