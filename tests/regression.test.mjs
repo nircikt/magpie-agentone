@@ -7,7 +7,7 @@ import { isPayloadLine, sseTextToCompletion, sseStreamWithModelFixup, contentToS
 import { normalizeSecret, tokenOf } from "../src/token.mjs"
 import { renewalRecord, verifySession, accountOf } from "../src/session.mjs"
 import { waitForDeviceToken } from "../src/device.mjs"
-import { defaultRun, resetLocalCache } from "../src/local.mjs"
+import { defaultRun, resetLocalCache, importLocalToken } from "../src/local.mjs"
 import { createUsageReader, num, usageFromCustomer } from "../src/usage.mjs"
 import { finiteTimeout, request } from "../src/http.mjs"
 import { AUTHORIZE_BUDGET_MS, DEVICE_CODE_TIMEOUT_MS, REFRESH_BUDGET_MS, REFRESH_VERIFY_TIMEOUT_MS } from "../src/constants.mjs"
@@ -583,7 +583,9 @@ test("本机导入的取消信号一路传到子进程", async () => {
   const flow=await method.authorize()
   await flow.callback("",{signal:controller.signal})
   assert.ok(seen.length>=1)
-  assert.equal(seen[0],controller.signal)
+  // 传下去的是内部联动信号（本机导入自己的预算也挂在它上面）：调用方取消必须传导过去。
+  assert.ok(seen[0] && typeof seen[0].aborted==="boolean")
+  assert.equal(seen[0].aborted,true)
 })
 
 test("defaultRun 收到取消就杀子进程", async () => {
@@ -677,4 +679,50 @@ test("伪流式保留上游自带的 index", () => {
   const payload={id:"x",choices:[{index:0,message:{tool_calls:[{index:7,id:"c",type:"function",function:{name:"f",arguments:"{}"}}]},finish_reason:null}]}
   const calls=contentToSse(payload).flatMap((f)=>f.choices?.[0]?.delta?.tool_calls??[])
   assert.equal(calls[0].index,7)
+})
+
+// ── 第九轮：本机导入总预算 / 取消不污染缓存 / 字符串时间戳 ──────────────
+
+test("本机导入有总预算，不会把 24 次 spawn 跑满", async () => {
+  resetLocalCache()
+  let spawns=0
+  const run=async()=>{spawns+=1;await new Promise((r)=>setTimeout(r,120));return {code:1,stdout:"",stderr:"locked"}}
+  const t=Date.now()
+  const out=await importLocalToken({platform:"linux",run,env:{},home:"C:/nonexistent",budgetMs:1000})
+  const ms=Date.now()-t
+  assert.ok(ms<4000, "总耗时 "+ms)
+  assert.ok(spawns<24, "spawn 次数 "+spawns)
+  assert.ok(out.notes.some((n)=>n.includes("超出预算")), JSON.stringify(out.notes))
+})
+
+test("本机导入预算到点会取消在跑的子进程", async () => {
+  resetLocalCache()
+  const seen=[]
+  const run=async(file,args,opts={})=>{seen.push(opts.signal);await new Promise((r)=>setTimeout(r,400));return {code:1,stdout:"",stderr:""}}
+  await importLocalToken({platform:"linux",run,env:{},home:"C:/nonexistent",budgetMs:1000})
+  assert.ok(seen.length>=1)
+  assert.equal(seen[seen.length-1].aborted,true)
+})
+
+test("被取消的本机导入不污染 miss 缓存", async () => {
+  resetLocalCache()
+  const controller=new AbortController()
+  const row="agent-one-web-auth-token.dev.agent-one|"+Buffer.from(TOKEN,"utf16le").toString("base64")
+  const cancelled=await importLocalToken({platform:"win32",env:{},home:"C:/x",signal:controller.signal,
+    run:async()=>{controller.abort();return {code:-3,stdout:"",stderr:"aborted",aborted:true}}})
+  assert.equal(cancelled.token,"")
+  // 紧接着的正常导入必须能找到凭据，而不是读到被取消写下的假 miss。
+  const next=await importLocalToken({platform:"win32",env:{},home:"C:/x",run:async()=>({code:0,stdout:row,stderr:""})})
+  assert.equal(next.token,TOKEN)
+})
+
+test("expiresAt 是字符串时间戳也要认（毫秒/秒）", () => {
+  const ms=accountOf({user:{id:"u"},session:{expiresAt:"1765684264212"}})
+  assert.equal(ms.expires,1765684264212)
+  const s=accountOf({user:{id:"u"},session:{expiresAt:"1765684264"}})
+  assert.equal(s.expires,1765684264000)
+  const iso=accountOf({user:{id:"u"},session:{expiresAt:"2026-12-14T03:51:04.212Z"}})
+  assert.equal(iso.expires,Date.parse("2026-12-14T03:51:04.212Z"))
+  const bad=accountOf({user:{id:"u"},session:{expiresAt:"not-a-date"}})
+  assert.equal(bad.expires,undefined)
 })

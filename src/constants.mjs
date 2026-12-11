@@ -36,6 +36,8 @@ export const REFRESH_LEAD_MS = 6 * 60 * 60 * 1000
 export const REFRESH_VERIFY_TIMEOUT_MS = 10_000
 /** 整个 refresh（本机读取 + 校验）的硬预算，超了就保持原凭据。 */
 export const REFRESH_BUDGET_MS = 12_000
+/** 本机导入整段搜索的硬预算：linux 最多 24 次 spawn，每次都可能卡满子进程超时。 */
+export const LOCAL_IMPORT_BUDGET_MS = 10_000
 export const USAGE_CACHE_MS = 60_000
 export const USAGE_CACHE_FAIL_MS = 5_000
 export const SSE_IDLE_TIMEOUT_MS = 30_000

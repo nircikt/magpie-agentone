@@ -233,7 +233,7 @@ check("信号合并不丢超时", () => {
 
 check("Windows 凭据用注入 env", () => {
   const source = read("src/local.mjs")
-  assert(source.includes("fromWindowsCredential(exec, notes, env)"), "Windows 分支忽略注入 env")
+  assert(source.includes("fromWindowsCredential(exec, notes, env, inner)"), "Windows 分支忽略注入 env")
   assert(!source.includes("{ ...process.env, MAGPIE_AGENTONE_TARGETS"), "仍硬用 process.env")
   return "baseEnv ?? process.env"
 })
@@ -289,7 +289,7 @@ check("403 不判登录失效", () => {
 
 check("expiresAt 秒级时间戳归一", () => {
   const source = read("src/session.mjs")
-  assert(source.includes("raw < 1e12 ? raw * 1000"), "epoch 秒被当毫秒会算出 1970 年")
+  assert(source.includes("numeric0 < 1e12 ? numeric0 * 1000"), "epoch 秒被当毫秒会算出 1970 年")
   return "秒 → 毫秒"
 })
 
@@ -433,7 +433,7 @@ check("续期：同串滑动延长要回写，预算到点掐孤儿", () => {
   assert(source.includes("void work.finally(() => refreshLocks.delete(key))"), "锁没等工作收尾")
   const local = read("src/local.mjs")
   assert(local.includes("signal?.addEventListener?.(\"abort\", onAbort, { once: true })"), "子进程不随取消收尾")
-  assert(local.includes("const exec = (file, args, opts = {}) => baseRun(file, args, { signal, ...opts })"), "取消信号没传给 run")
+  assert(local.includes("const exec = (file, args, opts = {}) => baseRun(file, args, { ...opts, signal: inner })"), "取消信号没传给 run")
   return "同串续期 + 取消传导"
 })
 
@@ -466,6 +466,30 @@ check("伪流式 tool_calls 带 index", () => {
   assert(source.includes("delta.tool_calls = message.tool_calls.map"), "tool_calls 原样搬运")
   assert(source.includes("Number.isInteger(call?.index) ? call.index : i"), "index 没兜底/没保留上游值")
   return "index 补齐且保留上游值"
+})
+
+check("本机导入有总预算且取消传导到每次 spawn", () => {
+  const constants = read("src/constants.mjs")
+  assert(/LOCAL_IMPORT_BUDGET_MS = 10_000/.test(constants), "缺本机导入总预算")
+  const source = read("src/local.mjs")
+  assert(source.includes('controller.abort(new Error("local import budget"))'), "预算到点没取消")
+  assert(source.includes("baseRun(file, args, { ...opts, signal: inner })"), "spawn 没拿到联动信号")
+  const guards = (source.match(/if \(signal\?\.aborted\) return null/g) ?? []).length
+  assert(guards >= 4, `平台循环的取消守卫只有 ${guards} 处`)
+  return "10s 预算 + 4 处循环守卫"
+})
+
+check("被取消的本机导入不写 miss 缓存", () => {
+  const source = read("src/local.mjs")
+  assert(source.includes("if (windowsCache && !inner.aborted) storeWindowsMiss"), "取消仍会污染 miss 缓存")
+  return "取消不写 miss"
+})
+
+check("expiresAt 的数字字符串也要认", () => {
+  const source = read("src/session.mjs")
+  assert(source.includes(String.raw`/^\d+(?:\.\d+)?$/`), "只认 number 类型的时间戳")
+  assert(source.includes("numeric0 < 1e12 ? numeric0 * 1000"), "秒/毫秒没区分")
+  return "字符串毫秒/秒 + ISO"
 })
 
 let passed = 0

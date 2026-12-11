@@ -40,8 +40,11 @@ export function accountOf({ user, session } = {}) {
   const name = typeof user?.name === "string" ? user.name.trim() : ""
   const uid = typeof user?.id === "string" ? user.id.trim() : ""
   const raw = session?.expiresAt
+  // 时间戳可能是数字，也可能是「数字字符串」（JSON 序列化常见）：只认 number 会让
+  // expires 整个丢掉，宿主就没有到期时间可按 refreshLead 提前续期。
   // 数字时间戳可能是「秒」：当成毫秒会算出 1970 年，凭据立刻被当成过期。
-  const numeric = typeof raw === "number" && Number.isFinite(raw) ? (raw > 0 && raw < 1e12 ? raw * 1000 : raw) : NaN
+  const numeric0 = typeof raw === "number" ? raw : typeof raw === "string" && /^\d+(?:\.\d+)?$/.test(raw.trim()) ? Number(raw.trim()) : NaN
+  const numeric = Number.isFinite(numeric0) ? (numeric0 > 0 && numeric0 < 1e12 ? numeric0 * 1000 : numeric0) : NaN
   const expires = Number.isFinite(numeric) ? numeric : Date.parse(String(raw ?? ""))
   return {
     accountId: email || name || "",

@@ -32,7 +32,7 @@ node --test tests/*.test.mjs
 node scripts/check.mjs
 ```
 
-两个命令都离线、不联网、不花 credits。当前基线：**88 个单测 + 60 项静态自查**。
+两个命令都离线、不联网、不花 credits。当前基线：**92 个单测 + 63 项静态自查**。
 
 ## 协议事实
 

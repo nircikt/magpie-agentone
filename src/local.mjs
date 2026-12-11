@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises"
 
 import { normalizeSecret, looksLikeToken } from "./token.mjs"
 import { finiteTimeout } from "./http.mjs"
+import { LOCAL_IMPORT_BUDGET_MS } from "./constants.mjs"
 
 export const SECRET_SERVICES = ["dev.agent-one", "com.agentone.app"]
 export const SECRET_KEYS = ["agent-one-web-auth-token", "AGENT_ONE_API_KEY"]
@@ -88,44 +89,70 @@ export async function importLocalToken({
   now = () => Date.now(),
   windowsCache = true,
   signal,
+  budgetMs = LOCAL_IMPORT_BUDGET_MS,
 } = {}) {
   const baseRun = run ?? ((file, args, opts) => defaultRun(file, args, { env, timeout, ...opts }))
+  // 本机搜索是「24 次 spawn」量级（linux: secret-tool 20 + keyctl 4），每次都可能卡满
+  // RUN_TIMEOUT_MS：没有总预算时，一次登录能拖到 6 分钟。这里给整段搜索一个上限，
+  // 并把取消一路传到子进程。
+  const controller = new AbortController()
+  const onCallerAbort = () => controller.abort(signal?.reason ?? new Error("aborted"))
+  if (signal?.aborted) onCallerAbort()
+  else signal?.addEventListener?.("abort", onCallerAbort, { once: true })
+  let budgetExceeded = false
+  const budgetTimer = setTimeout(() => {
+    budgetExceeded = true
+    controller.abort(new Error("local import budget"))
+  }, finiteTimeout(budgetMs, LOCAL_IMPORT_BUDGET_MS))
+  const inner = controller.signal
   // 取消信号要一路传到子进程：否则 refresh 预算到点后孤儿 PowerShell 还在跑。
-  const exec = (file, args, opts = {}) => baseRun(file, args, { signal, ...opts })
+  const exec = (file, args, opts = {}) => baseRun(file, args, { ...opts, signal: inner })
   const notes = []
-  if (signal?.aborted) return { token: "", source: "", key: "", service: "", notes: ["已取消本机导入"] }
-
-  const fromEnv = normalizeSecret(env[ENV_TOKEN])
-  if (looksLikeToken(fromEnv)) return { token: fromEnv, source: ENV_TOKEN, key: "", service: "", notes }
-
-  const fromFile = await readTokenFile({ env, home })
-  if (looksLikeToken(fromFile)) return { token: fromFile, source: "token file", key: "", service: "", notes }
-
-  if (platform === "win32") {
-    if (windowsCache) {
-      const hit = cachedWindowsWindows(now)
-      if (hit) return { ...hit, notes }
-      const miss = cachedWindowsMiss(now)
-      if (miss) return { token: "", source: "", key: "", service: "", notes: [...notes, ...miss] }
-    }
-    const before = notes.length
-    const hit = await fromWindowsCredential(exec, notes, env)
-    if (hit) {
-      storeWindowsCache(now, hit)
-      return hit
-    }
-    if (windowsCache) storeWindowsMiss(now, notes.slice(before))
-  } else if (platform === "darwin") {
-    const hit = await fromMacKeychain(exec, notes)
-    if (hit) return hit
-  } else if (platform === "linux") {
-    const hit = (await fromSecretTool(exec, notes)) || (await fromKeyctl(exec, notes))
-    if (hit) return hit
-  } else {
-    notes.push(`不支持的本机平台：${platform}`)
+  if (inner.aborted) {
+    clearTimeout(budgetTimer)
+    signal?.removeEventListener?.("abort", onCallerAbort)
+    return { token: "", source: "", key: "", service: "", notes: ["已取消本机导入"] }
   }
 
-  return { token: "", source: "", key: "", service: "", notes }
+  try {
+    const fromEnv = normalizeSecret(env[ENV_TOKEN])
+    if (looksLikeToken(fromEnv)) return { token: fromEnv, source: ENV_TOKEN, key: "", service: "", notes }
+
+    const fromFile = await readTokenFile({ env, home })
+    if (looksLikeToken(fromFile)) return { token: fromFile, source: "token file", key: "", service: "", notes }
+
+    if (platform === "win32") {
+      if (windowsCache) {
+        const hit = cachedWindowsWindows(now)
+        if (hit) return { ...hit, notes }
+        const miss = cachedWindowsMiss(now)
+        if (miss) return { token: "", source: "", key: "", service: "", notes: [...notes, ...miss] }
+      }
+      const before = notes.length
+      const hit = await fromWindowsCredential(exec, notes, env, inner)
+      if (hit) {
+        storeWindowsCache(now, hit)
+        return hit
+      }
+      // 被取消/超预算而没找到，不是「本机真的没有」：写进 miss 缓存会让接下来 30s 的
+      // 本机导入（含用户手动登录）全部假失败，还带着 aborted 的假原因。
+      if (windowsCache && !inner.aborted) storeWindowsMiss(now, notes.slice(before))
+    } else if (platform === "darwin") {
+      const hit = await fromMacKeychain(exec, notes, inner)
+      if (hit) return hit
+    } else if (platform === "linux") {
+      const hit = (await fromSecretTool(exec, notes, inner)) || (await fromKeyctl(exec, notes, inner))
+      if (hit) return hit
+    } else {
+      notes.push(`不支持的本机平台：${platform}`)
+    }
+
+    if (budgetExceeded) notes.push(`本机导入超出预算（${Math.round(finiteTimeout(budgetMs, LOCAL_IMPORT_BUDGET_MS) / 1000)} 秒），已停止搜索`)
+    return { token: "", source: "", key: "", service: "", notes }
+  } finally {
+    clearTimeout(budgetTimer)
+    signal?.removeEventListener?.("abort", onCallerAbort)
+  }
 }
 
 let windowsCacheEntry = { at: 0, value: null }
@@ -241,7 +268,7 @@ export function parseWindowsOutput(stdout) {
   return rows
 }
 
-async function fromWindowsCredential(exec, notes, baseEnv) {
+async function fromWindowsCredential(exec, notes, baseEnv, signal) {
   const script = Buffer.from(PS_SCRIPT, "utf16le").toString("base64")
   const args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", script]
   // 用注入的 env 作底：宿主/测试给的环境不能被 process.env 悄悄顶掉。
@@ -250,6 +277,7 @@ async function fromWindowsCredential(exec, notes, baseEnv) {
   let res = null
   let shell = "powershell"
   for (const candidate of ["powershell", "pwsh"]) {
+    if (signal?.aborted) return null
     res = await exec(candidate, args, { env })
     if (res.code !== -1 && !res.missing) {
       shell = candidate
@@ -306,9 +334,10 @@ export function decodeWindowsBlob(stdout) {
   return text.replace(/\u0000+$/g, "").replace(/\0+$/g, "")
 }
 
-async function fromMacKeychain(exec, notes) {
+async function fromMacKeychain(exec, notes, signal) {
   for (const service of SECRET_SERVICES) {
     for (const key of SECRET_KEYS) {
+      if (signal?.aborted) return null
       const res = await exec("security", ["find-generic-password", "-s", service, "-a", key, "-w"], {})
       if (res.code === 0) {
         const token = normalizeSecret(res.stdout)
@@ -334,10 +363,12 @@ const SECRET_TOOL_ATTRS = [
   ["target"],
 ]
 
-async function fromSecretTool(exec, notes) {
+async function fromSecretTool(exec, notes, signal) {
   for (const service of SECRET_SERVICES) {
     for (const key of SECRET_KEYS) {
       for (const attrs of SECRET_TOOL_ATTRS) {
+        // 锁定的钥匙串会让每次 lookup 卡满超时：预算到点必须立刻收手，别把 20 次跑满。
+        if (signal?.aborted) return null
         const args = ["lookup"]
         if (attrs.length === 1) args.push(attrs[0], service)
         else args.push(attrs[0], service, attrs[1], key)
@@ -357,9 +388,10 @@ async function fromSecretTool(exec, notes) {
   return null
 }
 
-async function fromKeyctl(exec, notes) {
+async function fromKeyctl(exec, notes, signal) {
   for (const service of SECRET_SERVICES) {
     for (const key of SECRET_KEYS) {
+      if (signal?.aborted) return null
       const desc = `${service}:${key}`
       const search = await exec("keyctl", ["search", "@u", "user", desc], {})
       if (search.missing) {
