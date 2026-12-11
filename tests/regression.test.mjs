@@ -14,6 +14,7 @@ import { AUTHORIZE_BUDGET_MS, DEVICE_CODE_TIMEOUT_MS, REFRESH_BUDGET_MS, REFRESH
 import { AgentOneProviderPlugin } from "../index.mjs"
 
 const json = (payload) => new Response(JSON.stringify(payload), { status: 200, headers: { "content-type": "application/json" } })
+const sse = (text) => new Response(text, { status: 200, headers: { "content-type": "text/event-stream" } })
 
 
 const TOKEN = "A".repeat(32)
@@ -850,6 +851,45 @@ test("out-of-range quota timestamps preserve valid quota", async () => {
     assert.equal(result.error, undefined)
     assert.equal(result.windows[0].used, 5)
   }
+})
+
+// ── 第十五轮：模型错误口径 / 超时取消 / [DONE] 截断 / modelFixup ──────────
+
+test("模型错误在 JSON 与 SSE 两条路径折同一个 404", async () => {
+  const err = { error: { message: "model not found: gpt-4o", type: "invalid_request_error" } }
+  const j = await normalizeResponse(json(err), { stream: false })
+  const s = await normalizeResponse(sse('data: {"error":{"message":"model not found: gpt-4o"}}\n\ndata: [DONE]\n\n'), { stream: false })
+  assert.equal(j.status, 404)
+  assert.equal(s.status, 404)
+  assert.equal((await j.json()).error.code, "model_not_found")
+  assert.equal((await s.json()).error.code, "model_not_found")
+})
+
+test("读体超时后真正取消上游流并解锁 body", async () => {
+  let cancelled = 0
+  const stream = new ReadableStream({
+    start(c) { c.enqueue(new TextEncoder().encode('data: {"choices":[]}\n\n')) },
+    cancel() { cancelled++ },
+  })
+  const res = new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } })
+  const out = await normalizeResponse(res, { stream: false, idleTimeoutMs: 200 })
+  assert.equal(out.status, 504)
+  assert.equal(cancelled, 1)
+  assert.equal(res.body.locked, false)
+})
+
+test("[DONE] 之后的畸形注入帧不再累积正文", () => {
+  const folded = sseTextToCompletion('data: {"choices":[{"index":0,"delta":{"content":"前面"},"finish_reason":null}]}\n\ndata: [DONE]\n\ndata: {"choices":[{"index":0,"delta":{"content":"后面注入"},"finish_reason":"stop"}]}\n\n')
+  assert.equal(folded.choices[0].message.content, "前面")
+})
+
+test("modelFixup=false 时合成 SSE 保留上游 model，true 时改写为 agent-one-auto", async () => {
+  const payload = { id: "x", model: "upstream-other-model", choices: [{ index: 0, message: { role: "assistant", content: "hi" }, finish_reason: "stop" }] }
+  const modelOf = (text) => (text.match(/"model":"([^"]+)"/) ?? [])[1]
+  const keep = await (await normalizeResponse(json(payload), { stream: true, modelFixup: false })).text()
+  const fix = await (await normalizeResponse(json(payload), { stream: true, modelFixup: true })).text()
+  assert.equal(modelOf(keep), "upstream-other-model")
+  assert.equal(modelOf(fix), "agent-one-auto")
 })
 
 // ── 第十三轮：上游 "stop"+tool_calls 必须纠正为 "tool_calls" ────────────

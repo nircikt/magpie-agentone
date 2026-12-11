@@ -1,5 +1,16 @@
 # CHANGELOG
 
+## 1.0.15
+
+第十五轮全面自检（上一轮独立复查留下的 4 项，全部实测确认为真缺陷并修复）：
+
+- **模型错误在 SSE 路径折成 429 而不是 404**：同一个 `model not found` 错误，非流式 200 JSON 路径折 404 `model_not_found`，但 SSE 折出的 error 落到 `classifyRejection` 兜底成 429 `rate_limited` —— 宿主会把「模型不存在」当限流反复重试，而不是搁置该模型。现在两条路径同口径折 404。
+- **读体超时后上游流没被真正取消（连接泄漏）**：原先先 `res.text()` 再 `res.body.cancel()`，但 `text()` 已锁住 body，`cancel()` 只拿到 rejected promise，上游流一直挂着。实测 `cancelled:0, locked:true`。改为显式 `getReader()` 读、超时 `reader.cancel()` + `releaseLock()`，实测 `cancelled:1, locked:false`。
+- **`[DONE]` 之后仍继续累积正文**：上游畸形地在结束标记后再发内容帧时，正文会被拼进去（实测 `"前面后面注入"`）。现在遇到 `[DONE]` 立即停止累积。
+- **`modelFixup=false` 时合成 SSE 仍写死 `agent-one-auto`**：`contentToSse` 默认 model 绕过了开关。现在关闭改写时保留上游 model（实测 `upstream-other-model` 原样保留，开启时仍改写为 `agent-one-auto`）。
+
+质量门：**110 个单测 + 68 项静态自查全绿**。
+
 ## 1.0.14
 
 - 修复额度周期日期越界导致整个额度读取失败：有限数字并不保证处于 JavaScript Date 的有效范围。`current_period_end: 1e20` 或超大数字字符串原先使 `toISOString()` 抛 `RangeError: Invalid time value`。现在仅省略无效的 until/resetsAt，保留有效 Credits 数值。

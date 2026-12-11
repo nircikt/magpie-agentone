@@ -327,8 +327,10 @@ check("非流式读体有截止时间", () => {
   const source = read("src/relay.mjs")
   assert(source.includes("async function readTextBounded"), "缺少有界读体")
   assert((source.match(/readTextBounded\(res, idleTimeoutMs\)/g) ?? []).length === 2, "两条读体路径都要有界")
-  assert(source.includes("releaseBody(res)"), "超时后未释放连接")
-  return "readTextBounded ×2"
+  // 超时必须真正取消底层流：res.text() 会锁住 body，之后的 cancel 只会拿到 rejected promise。
+  assert(source.includes("res.body?.getReader?.()"), "超时路径必须用显式 reader 才能取消上游流")
+  assert(source.includes("reader?.cancel?.()"), "超时后未取消上游流")
+  return "readTextBounded ×2 · reader.cancel"
 })
 
 check("modelFixup=false 也套看门狗", () => {

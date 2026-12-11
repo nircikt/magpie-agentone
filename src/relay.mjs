@@ -83,28 +83,49 @@ function mergeHeaders(...sources) {
  * 否则上游「200 后一个字节都不吐」会让请求永久挂住（首字节看门狗此时已停）。
  */
 async function readTextBounded(res, ms) {
-  const read = res.text().then(
-    (text) => ({ text, failed: false }),
-    () => ({ text: "", failed: true })
-  )
+  // 不能先 res.text() 再 cancel：text() 会锁住 body，超时后的 cancel 只会拿到 rejected promise，
+  // 上游流一直挂着（实测 locked:true / cancelled:0）。用显式 reader，超时时才能真正 cancel。
+  const reader = res.body?.getReader?.()
+  const read = (async () => {
+    const decoder = new TextDecoder()
+    let text = ""
+    try {
+      if (!reader) {
+        text = await res.text()
+      } else {
+        for (;;) {
+          const { done, value } = await reader.read()
+          if (done) break
+          text += decoder.decode(value, { stream: true })
+        }
+        text += decoder.decode()
+      }
+      return { text, failed: false }
+    } catch {
+      return { text: "", failed: true }
+    }
+  })()
   if (!(ms > 0)) return read
   let timer
   try {
     return await Promise.race([
       read,
       new Promise((resolve) => {
-        timer = setTimeout(() => resolve({ text: "", failed: true, stalled: true }), ms)
+        timer = setTimeout(() => {
+          try {
+            Promise.resolve(reader?.cancel?.()).catch(() => {})
+            // 取消后释放锁，body 不再 locked，宿主回收时不会当成「还在读」。
+            try {
+              reader?.releaseLock?.()
+            } catch {}
+          } catch {}
+          resolve({ text: "", failed: true, stalled: true })
+        }, ms)
       }),
     ])
   } finally {
     clearTimeout(timer)
   }
-}
-
-function releaseBody(res) {
-  try {
-    res.body?.cancel?.().catch(() => {})
-  } catch {}
 }
 
 function htmlLike(contentType) {
@@ -341,7 +362,6 @@ export async function normalizeResponse(res, { stream = false, modelFixup = true
     // 调用方要的是非流式：把 SSE 聚合成一个 chat.completion，别让 SDK 去解析事件流。
     const read = await readTextBounded(res, idleTimeoutMs)
     if (read.stalled) {
-      releaseBody(res)
       return errorResponse(CODES.TIMEOUT, `上游 ${Math.round(idleTimeoutMs / 1000)} 秒没有吐完事件流正文`, 504, retryAfterHeaders(3))
     }
     if (read.failed) return errorResponse(CODES.NETWORK, "上游事件流读到一半连接中断", 504, retryAfterHeaders(2))
@@ -356,7 +376,12 @@ export async function normalizeResponse(res, { stream = false, modelFixup = true
     }
     const payload = folded?.error ? folded : parseJson(text)
     if (payload?.error) {
+      // 和非流式 200 路径同口径：模型不可用折 404 model_not_found，
+      // 否则 SSE 折出的 error 落到 classifyRejection 兜底成 rate_limited，宿主反复重试却不搁置模型。
       const said = upstreamMessage(payload, text)
+      if (MODEL_UNAVAILABLE_RE.test(said)) {
+        return errorResponse(CODES.MODEL_NOT_FOUND, said || "模型不可用", 404)
+      }
       const kind = classifyRejection(502, said, payload)
       return rejectionResponse(kind.kind, 502, kind.said)
     }
@@ -367,7 +392,6 @@ export async function normalizeResponse(res, { stream = false, modelFixup = true
 
   const read = await readTextBounded(res, idleTimeoutMs)
   if (read.stalled) {
-    releaseBody(res)
     return errorResponse(CODES.TIMEOUT, `上游 ${Math.round(idleTimeoutMs / 1000)} 秒没有吐完响应正文`, 504, retryAfterHeaders(3))
   }
   // 读失败不是「上游给了空响应」：那是连接中断，按可重试的网络错误上报。
@@ -399,7 +423,8 @@ export async function normalizeResponse(res, { stream = false, modelFixup = true
         return errorResponse(CODES.UPSTREAM, "上游返回了空回答（choices 非空但 message 没有正文/工具调用/推理）", 502, retryAfterHeaders(2))
       }
       if (stream) {
-        const frames = contentToSse(payload)
+        // modelFixup=false 时也要让合成的 SSE 帧保留上游 model，不能写死 MODEL_ID。
+        const frames = contentToSse(payload, { model: modelFixup ? MODEL_ID : String(payload.model ?? MODEL_ID) })
         if (frames) {
           const body = `${frames.map((f) => `data: ${JSON.stringify(f)}`).join("\n\n")}\n\ndata: [DONE]\n\n`
           return new Response(body, { status: 200, headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache" } })

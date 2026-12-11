@@ -175,6 +175,8 @@ export function sseTextToCompletion(text, { model = MODEL_ID } = {}) {
   let sawFrame = false
 
   for (const line of String(text ?? "").split(/\r?\n/)) {
+    // [DONE] 是流结束标记：之后若还有畸形注入帧，绝不能继续累积正文。
+    if (/^data:\s*\[DONE\]\s*$/i.test(String(line ?? "").trim())) break
     const frame = parseFrame(line)
     if (!frame) continue
     sawFrame = true
