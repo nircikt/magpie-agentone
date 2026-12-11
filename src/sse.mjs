@@ -251,10 +251,15 @@ export function contentToSse(payload, { id, model = MODEL_ID } = {}) {
   // AgentOne 的推理字段是 reasoning_details（加密块数组）：不搬过去，「只有推理没有正文」
   // 的合法响应合成后就成了空 delta，会被下面的空回答检查误判。
   if (Array.isArray(message.reasoning_details) && message.reasoning_details.length) delta.reasoning_details = message.reasoning_details
-  if (Array.isArray(message.tool_calls) && message.tool_calls.length) {
+  // 残缺槽位（null / {function:5} / id 和 name 全空）不能搬进流式 delta：
+  // 宿主的增量累加会产出幻影 tool_call（没法调用还占槽），与折叠路径 usableTools 同口径过滤。
+  const usableCalls = Array.isArray(message.tool_calls)
+    ? message.tool_calls.filter((c) => c && typeof c === "object" && (c.id || c.function?.name))
+    : []
+  if (usableCalls.length) {
     // 流式 delta 的 tool_calls 必须带 index（OpenAI 规范必需字段）：非流式 message 里没有，
     // 直接搬过去宿主的增量累加会错位/丢调用。
-    delta.tool_calls = message.tool_calls.map((call, i) => ({
+    delta.tool_calls = usableCalls.map((call, i) => ({
       ...call,
       index: Number.isInteger(call?.index) ? call.index : i,
     }))

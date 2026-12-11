@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { readFileSync } from "node:fs"
 import { CODES, deviceTokenError, retryAfterHeaders, retryAfterOf, retryAfterSeconds } from "../src/errors.mjs"
-import { classifyRejection, createRelay, normalizeResponse } from "../src/relay.mjs"
+import { classifyRejection, createRelay, normalizeResponse, prepareChatBody } from "../src/relay.mjs"
 import { isPayloadLine, sseTextToCompletion, sseStreamWithModelFixup, contentToSse } from "../src/sse.mjs"
 import { normalizeSecret, tokenOf } from "../src/token.mjs"
 import { renewalRecord, verifySession, accountOf } from "../src/session.mjs"
@@ -1211,4 +1211,33 @@ test("超大 timeout 不再溢出成 1ms 自杀", async () => {
     fetchImpl: async () => new Promise((r) => setTimeout(() => r(new Response("{}", { status: 200 })), 50)),
   })
   assert.equal(res.status, 200)
+})
+
+// ── 第二十一轮：伪流式残缺槽位过滤 / 顶层数组请求体不被篡改 ─────────────
+
+test("contentToSse 过滤残缺 tool_call 槽位（与折叠路径同口径）", () => {
+  const payload = { id: "x", choices: [{ message: { role: "assistant", content: null, tool_calls: [
+    { id: "c1", type: "function", function: { name: "f1", arguments: "{}" } },
+    null,
+    { function: 5 },
+    { id: "", type: "function", function: { name: "", arguments: "" } },
+  ] }, finish_reason: "tool_calls" }] }
+  const calls = contentToSse(payload)[0].choices[0].delta.tool_calls
+  assert.deepEqual(calls, [{ id: "c1", type: "function", function: { name: "f1", arguments: "{}" }, index: 0 }])
+})
+
+test("prepareChatBody 顶层数组请求体原样透传，不被展开成对象", () => {
+  const prepared = prepareChatBody("[1,2,3]")
+  assert.equal(prepared.ok, true)
+  assert.equal(prepared.body, "[1,2,3]")
+  assert.equal(prepared.stream, false)
+})
+
+test("parseJson 顶层数组返回 null（响应侧走 passthrough 行为不变）", async () => {
+  const res = await normalizeResponse(
+    new Response(JSON.stringify([{ id: "m1" }]), { status: 200, headers: { "content-type": "application/json" } }),
+    { stream: false }
+  )
+  assert.equal(res.status, 200)
+  assert.deepEqual(await res.json(), [{ id: "m1" }])
 })

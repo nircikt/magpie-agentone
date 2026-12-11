@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## 1.0.22
+
+第二十一轮自检修复 2 项（均有修复前/后数据）：
+
+- **伪流式合成把残缺 tool_call 槽位发给宿主**：`contentToSse` 对非流式 JSON 合成 SSE 时不过滤 tool_calls（null / {function:5} / id 和 name 全空的槽都发出去，实测合成出 `{"index":1}`、`{"function":5,"index":2}` 残缺 delta）——宿主流式增量累加会产出无法调用的幻影 tool_call。现与折叠路径 usableTools 同口径过滤，只发 id 或 function.name 非空的槽。
+- **顶层数组请求体被展开篡改**：`parseJson` 把 `[1,2,3]` 也当对象，`prepareChatBody` 展开成 `{"0":1,"1":2,"2":3,"model":…}` 转发给上游（实测 body 被改写）。现在顶层数组一律原样透传；响应侧顶层数组本来就走 passthrough，行为不变。
+- 质量门加到 **138 个单测 + 74 项静态自查**。
+
 ## 1.0.21
 
 第二十轮自检修复 2 项（均有修复前/后数据）：

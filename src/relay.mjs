@@ -137,7 +137,9 @@ function parseJson(text) {
   if (!text) return null
   try {
     const value = JSON.parse(text)
-    return value && typeof value === "object" ? value : null
+    // 顶层数组不是聊天载荷：prepareChatBody 把 [1,2,3] 展开成 {"0":1,...,"model":…}
+    // 会篡改请求体发给上游。响应侧遇到顶层数组本来也走 passthrough，行为不变。
+    return value && typeof value === "object" && !Array.isArray(value) ? value : null
   } catch {
     return null
   }

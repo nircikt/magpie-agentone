@@ -469,7 +469,7 @@ check("200 空 choices 不当回答", () => {
 
 check("伪流式 tool_calls 带 index", () => {
   const source = read("src/sse.mjs")
-  assert(source.includes("delta.tool_calls = message.tool_calls.map"), "tool_calls 原样搬运")
+  assert(source.includes("delta.tool_calls = usableCalls.map"), "tool_calls 搬运前过滤残缺槽位")
   assert(source.includes("Number.isInteger(call?.index) ? call.index : i"), "index 没兜底/没保留上游值")
   return "index 补齐且保留上游值"
 })
@@ -555,6 +555,15 @@ check("stop+tool_calls 纠正为 tool_calls", () => {
   assert(sse.includes('return line.replace(/"finish_reason"\\s*:\\s*"stop"/'), "纠正不是定点替换，可能破坏上游帧")
   assert(sse.includes("if (!withTools) return line"), "纯文本帧被误改")
   return "合成/折叠/透传三条路径都纠正"
+})
+
+check("伪流式残缺槽位过滤 / 顶层数组请求体不篡改", () => {
+  const sse = read("src/sse.mjs")
+  const relay = read("src/relay.mjs")
+  assert(sse.includes("usableCalls"), "contentToSse 没有残缺槽位过滤")
+  assert(sse.includes("(c.id || c.function?.name)"), "槽位过滤判据不是 id||function.name")
+  assert(relay.includes("!Array.isArray(value)"), "parseJson 没排除顶层数组")
+  return "contentToSse 与折叠路径同口径过滤、数组请求体原样透传"
 })
 
 check("主动刷新不吃缓存 / 超大 timeout 不溢出", () => {
