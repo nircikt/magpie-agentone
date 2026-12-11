@@ -1,4 +1,4 @@
-import { MODEL_ID } from "./constants.mjs"
+import { MODEL_ID, SSE_IDLE_TIMEOUT_MS } from "./constants.mjs"
 
 const MODEL_FIELD_RE = /"model"\s*:\s*"[^"]*"/
 
@@ -7,7 +7,14 @@ export function rewriteModelLine(line) {
   return line.replace(MODEL_FIELD_RE, `"model":"${MODEL_ID}"`)
 }
 
-export function sseStreamWithModelFixup(upstream, { model = MODEL_ID, idleTimeoutMs = 120_000, onIdle } = {}) {
+/** 注释帧（`: keepalive`）与空行不算正文，不能用来重置看门狗。 */
+export function isPayloadLine(line) {
+  const text = String(line ?? "").trim()
+  if (!text || text.startsWith(":")) return false
+  return text.startsWith("data:")
+}
+
+export function sseStreamWithModelFixup(upstream, { model = MODEL_ID, idleTimeoutMs = SSE_IDLE_TIMEOUT_MS, onIdle } = {}) {
   if (!upstream || typeof upstream.getReader !== "function") return upstream
 
   const reader = upstream.getReader()
@@ -31,7 +38,7 @@ export function sseStreamWithModelFixup(upstream, { model = MODEL_ID, idleTimeou
       closed = true
       closeReader()
       try {
-        const message = onIdle?.() ?? `上游 ${Math.round(idleTimeoutMs / 1000)} 秒没有任何数据，已中断`
+        const message = onIdle?.() ?? `上游 ${Math.round(idleTimeoutMs / 1000)} 秒没有吐出任何正文（只有心跳），已中断`
         controller.enqueue(encoder.encode(`data: ${JSON.stringify({ error: { message, type: "upstream_error", code: "stream_idle" } })}\n\n`))
         controller.enqueue(encoder.encode("data: [DONE]\n\n"))
         controller.close()
@@ -69,13 +76,14 @@ export function sseStreamWithModelFixup(upstream, { model = MODEL_ID, idleTimeou
             return
           }
           const text = decoder.decode(chunk.value, { stream: true })
-          if (text.trim()) armIdle(controller)
           pending += text
 
           let idx
           while ((idx = pending.indexOf("\n")) >= 0) {
             const line = pending.slice(0, idx)
             pending = pending.slice(idx + 1)
+            // 只有真正的 data 帧才续命：否则「200 + 只有 keepalive」会永久挂住。
+            if (isPayloadLine(line)) armIdle(controller)
             if (!line.trim()) {
               controller.enqueue(encoder.encode("\n"))
               continue
@@ -123,4 +131,76 @@ export function contentToSse(payload, { id, model = MODEL_ID } = {}) {
   frames.push({ ...base, choices: [{ index: 0, delta, finish_reason: choice.finish_reason ?? "stop" }] })
   if (payload.usage) frames.push({ ...base, choices: [], usage: payload.usage })
   return frames
+}
+
+function parseFrame(line) {
+  const text = String(line ?? "").trim()
+  if (!text.startsWith("data:")) return null
+  const body = text.slice(5).trim()
+  if (!body || body === "[DONE]") return null
+  try {
+    const value = JSON.parse(body)
+    return value && typeof value === "object" ? value : null
+  } catch {
+    return null
+  }
+}
+
+/** 把 SSE 文本折回一个 chat.completion（调用方要非流式、上游却给了事件流时用）。 */
+export function sseTextToCompletion(text, { model = MODEL_ID } = {}) {
+  let id = ""
+  let created = 0
+  let content = ""
+  let reasoning = ""
+  let finish = null
+  let usage = null
+  let error = null
+  const tools = new Map()
+  let sawFrame = false
+
+  for (const line of String(text ?? "").split(/\r?\n/)) {
+    const frame = parseFrame(line)
+    if (!frame) continue
+    sawFrame = true
+    if (frame.error && !Array.isArray(frame.choices)) {
+      error = frame.error
+      continue
+    }
+    id ||= String(frame.id ?? "")
+    created ||= Number(frame.created) || 0
+    if (frame.usage && typeof frame.usage === "object") usage = frame.usage
+    const choice = Array.isArray(frame.choices) ? frame.choices[0] : null
+    if (!choice) continue
+    const delta = choice.delta ?? choice.message ?? {}
+    if (typeof delta.content === "string") content += delta.content
+    if (typeof delta.reasoning_content === "string") reasoning += delta.reasoning_content
+    if (choice.finish_reason) finish = choice.finish_reason
+    if (Array.isArray(delta.tool_calls)) {
+      for (const call of delta.tool_calls) {
+        const index = Number.isInteger(call?.index) ? call.index : tools.size
+        const slot = tools.get(index) ?? { id: "", type: "function", function: { name: "", arguments: "" } }
+        if (call?.id) slot.id = call.id
+        if (call?.type) slot.type = call.type
+        if (typeof call?.function?.name === "string") slot.function.name += call.function.name
+        if (typeof call?.function?.arguments === "string") slot.function.arguments += call.function.arguments
+        tools.set(index, slot)
+      }
+    }
+  }
+
+  if (!sawFrame) return null
+  if (error && !content && !reasoning && tools.size === 0) return { error }
+
+  const message = { role: "assistant", content: content || null }
+  if (reasoning) message.reasoning_content = reasoning
+  if (tools.size) message.tool_calls = [...tools.entries()].sort((a, b) => a[0] - b[0]).map(([, v]) => v)
+
+  return {
+    id: id || "chatcmpl-agentone",
+    object: "chat.completion",
+    created: created || Math.floor(Date.now() / 1000),
+    model,
+    choices: [{ index: 0, message, finish_reason: finish ?? (tools.size ? "tool_calls" : "stop") }],
+    ...(usage ? { usage } : {}),
+  }
 }

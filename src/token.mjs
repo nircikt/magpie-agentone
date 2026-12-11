@@ -2,7 +2,8 @@ const TOKEN_MIN = 16
 const TOKEN_MAX = 512
 const TOKEN_RE = /^[A-Za-z0-9._~+/=:-]+$/
 const BEARER_RE = /^bearer\s+/i
-const COOKIE_RE = /^[A-Za-z0-9_.\-$]+=([^;]+)/
+const PREFERRED_COOKIE_RE = /(?:^|;)\s*(?:__Secure-)?(?:better-auth\.)?session[_.]?token\s*=\s*([^;]+)/i
+const COOKIE_PAIR_RE = /([A-Za-z0-9_.\-$]+)\s*=\s*([^;]*)/g
 
 function looksLikeTokenValue(value) {
   if (typeof value !== "string") return false
@@ -48,10 +49,22 @@ export function normalizeSecret(raw) {
     }
   }
 
-  if (!looksLikeTokenValue(value)) {
-    const cookie = COOKIE_RE.exec(value)
-    if (cookie && looksLikeTokenValue(cookie[1].trim())) value = cookie[1].trim()
+  let cookieToken = ""
+  const preferred = PREFERRED_COOKIE_RE.exec(value)
+  if (preferred && looksLikeTokenValue(preferred[1].trim())) cookieToken = preferred[1].trim()
+  if (!cookieToken) {
+    for (const match of value.matchAll(COOKIE_PAIR_RE)) {
+      const name = match[1].toLowerCase()
+      // 只认会话/令牌类 cookie：其余字段再长也不是 token。
+      if (!/(?:^|[._-])(?:session|access|auth|sid|sessionid|token)(?:[._-]?(?:token|id|sid))?$/.test(name) && !/token$/.test(name)) continue
+      const candidate = match[2].trim()
+      if (looksLikeTokenValue(candidate)) {
+        cookieToken = candidate
+        break
+      }
+    }
   }
+  if (cookieToken) value = cookieToken
 
   return value
 }

@@ -86,12 +86,16 @@ export async function importLocalToken({
     if (windowsCache) {
       const hit = cachedWindowsWindows(now)
       if (hit) return { ...hit, notes }
+      const miss = cachedWindowsMiss(now)
+      if (miss) return { token: "", source: "", key: "", service: "", notes: [...notes, ...miss] }
     }
+    const before = notes.length
     const hit = await fromWindowsCredential(exec, notes, timeout)
     if (hit) {
       storeWindowsCache(now, hit)
       return hit
     }
+    if (windowsCache) storeWindowsMiss(now, notes.slice(before))
   } else if (platform === "darwin") {
     const hit = await fromMacKeychain(exec, notes)
     if (hit) return hit
@@ -106,6 +110,7 @@ export async function importLocalToken({
 }
 
 let windowsCacheEntry = { at: 0, value: null }
+let windowsMissEntry = { at: 0, notes: [] }
 
 function cachedWindowsWindows(now) {
   if (!windowsCacheEntry.value) return null
@@ -115,10 +120,23 @@ function cachedWindowsWindows(now) {
 
 function storeWindowsCache(now, value) {
   windowsCacheEntry = { at: now(), value: { ...value, notes: [] } }
+  windowsMissEntry = { at: 0, notes: [] }
+}
+
+/** 没找到也要缓存：否则每次 refresh 都白 spawn 一次 PowerShell。 */
+function cachedWindowsMiss(now) {
+  if (!windowsMissEntry.at) return null
+  if (now() - windowsMissEntry.at > WINDOWS_CACHE_MS) return null
+  return windowsMissEntry.notes
+}
+
+function storeWindowsMiss(now, notes) {
+  windowsMissEntry = { at: now(), notes: [...notes] }
 }
 
 export function resetLocalCache() {
   windowsCacheEntry = { at: 0, value: null }
+  windowsMissEntry = { at: 0, notes: [] }
 }
 
 async function readTokenFile({ env, home }) {

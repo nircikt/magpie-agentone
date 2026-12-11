@@ -58,6 +58,7 @@ export function renewalRecord(token, session, user) {
   return {
     access: token,
     ...(who.accountId ? { accountId: who.accountId } : {}),
+    ...(who.uid ? { uid: who.uid } : {}),
     ...(who.expires ? { expires: who.expires } : {}),
   }
 }

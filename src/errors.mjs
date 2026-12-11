@@ -37,6 +37,31 @@ export function retryAfterHeaders(seconds = 3) {
   return { "retry-after": String(Math.max(1, Math.round(seconds))) }
 }
 
+/**
+ * 上游 Retry-After 归一：数字秒只走数字分支（不被 Date.parse 误解析），
+ * 非数字才试 HTTP-date；缺失/0/负/非法回退 fallback。统一 clamp 到 [1, cap]。
+ */
+export function retryAfterSeconds(raw, { fallback = 60, cap = 60, now = Date.now() } = {}) {
+  const text = String(raw ?? "").trim()
+  const clamp = (value) => Math.min(cap, Math.max(1, Math.round(value)))
+  if (!text) return clamp(fallback)
+  if (/^-?\d+(\.\d+)?$/.test(text)) {
+    const value = Number(text)
+    if (!Number.isFinite(value) || value <= 0) return clamp(fallback)
+    return clamp(value)
+  }
+  const ms = Date.parse(text)
+  if (!Number.isFinite(ms)) return clamp(fallback)
+  const seconds = (ms - now) / 1000
+  if (!(seconds > 0)) return clamp(fallback)
+  return clamp(seconds)
+}
+
+export function retryAfterOf(headers, options) {
+  const raw = typeof headers?.get === "function" ? headers.get("retry-after") : headers?.["retry-after"]
+  return retryAfterSeconds(raw, options)
+}
+
 export function upstreamMessage(payload, fallback = "") {
   if (payload && typeof payload === "object") {
     const err = payload.error

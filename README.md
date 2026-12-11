@@ -32,7 +32,7 @@ node --test tests/*.test.mjs
 node scripts/check.mjs
 ```
 
-两个命令都离线、不联网、不花 credits。
+两个命令都离线、不联网、不花 credits。当前基线：**34 个单测 + 19 项静态自查**。
 
 ## 协议事实
 
@@ -41,4 +41,5 @@ node scripts/check.mjs
 - 图片与 PDF 通过 `image_url` 的 data URI 传入；PDF 用 `data:application/pdf;base64,…` 放进 `image_url.image_url.url`。
 - 会话不滑动续期，`expiresAt` 固定为登录 + 7 天；到期后 `refresh()` 只能在本机有新 token 时续期，否则需重新登录。
 - 上游把内部故障伪装成 429 `provider_error`，耗时 25–42 秒且无 `Retry-After`；本插件把它改写成 502 并补 3 秒头。
-- 流式是伪流式：首个 delta 可能晚于 14 秒，期间没有保活帧；空闲看门狗设为 30 秒。
+- 流式是伪流式：首个 delta 可能晚于 14 秒，期间没有保活帧；空闲看门狗设为 30 秒，且只有真正的 `data:` 帧才续命（`: keepalive` 注释帧不算正文）。
+- 调用方 `stream:false` 但上游回事件流时，插件会把 SSE 折回一个 `chat.completion`（含分段工具调用拼接与 usage）。

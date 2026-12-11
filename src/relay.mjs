@@ -1,12 +1,15 @@
-import { CODES, errorResponse, errorText, retryAfterHeaders, upstreamMessage } from "./errors.mjs"
+import { CODES, errorResponse, errorText, retryAfterHeaders, retryAfterOf, upstreamMessage } from "./errors.mjs"
 import { MODEL_ID, SSE_IDLE_TIMEOUT_MS } from "./constants.mjs"
 import { stripProviderPrefix } from "./model.mjs"
-import { contentToSse, sseStreamWithModelFixup } from "./sse.mjs"
+import { contentToSse, sseStreamWithModelFixup, sseTextToCompletion } from "./sse.mjs"
 
 const CHAT_RE = /\/chat\/completions\/?$/
 const MODEL_UNAVAILABLE_RE = /model unavailable|model not found|unknown model|unsupported model/i
 const RATE_RE = /rate\s*limit|too many|limit exceeded|请求过多|频率|限流|per\s*(minute|hour|day)|rpm|tpm|retry after/i
-const CREDIT_RE = /credit|balance|余额|欠费|充值|积分|insufficient|exhausted|quota|payment required/i
+/** 强额度词：命中即判额度耗尽，优先于限流（"credit limit exceeded" 不能被当成临时限流）。 */
+const CREDIT_STRONG_RE = /余额不足|余额|欠费|充值|insufficient|exhausted|payment required|credits?\b|balance/i
+const CREDIT_WEAK_RE = /积分|quota/i
+const PROVIDER_RE = /provider|internal|upstream|unavailable|didn't go through|try again/i
 
 const HOP_HEADERS = ["content-length", "content-encoding", "transfer-encoding", "connection", "keep-alive"]
 
@@ -31,11 +34,14 @@ function requestOf(input) {
   return null
 }
 
-function sanitizeHeaders(headers) {
+function mergeHeaders(...sources) {
   const out = new Headers()
-  for (const [key, value] of new Headers(headers ?? undefined).entries()) {
-    if (HOP_HEADERS.includes(key.toLowerCase())) continue
-    out.set(key, value)
+  for (const source of sources) {
+    if (!source) continue
+    for (const [key, value] of new Headers(source).entries()) {
+      if (HOP_HEADERS.includes(key.toLowerCase())) continue
+      out.set(key, value)
+    }
   }
   return out
 }
@@ -43,11 +49,6 @@ function sanitizeHeaders(headers) {
 function htmlLike(contentType) {
   const value = String(contentType ?? "").toLowerCase()
   return value.includes("text/html") || value.includes("application/xhtml")
-}
-
-function jsonLike(contentType) {
-  const value = String(contentType ?? "").toLowerCase()
-  return value.includes("json")
 }
 
 function parseJson(text) {
@@ -64,31 +65,42 @@ export function classifyRejection(status, text, payload) {
   const said = upstreamMessage(payload, text)
   const type = String(payload?.error?.type ?? payload?.error?.code ?? "")
   const haystack = `${type} ${said}`
+  if (CREDIT_STRONG_RE.test(haystack)) return { kind: "credit", said }
   if (RATE_RE.test(haystack)) return { kind: "rate", said }
-  if (CREDIT_RE.test(haystack)) return { kind: "credit", said }
-  if (/provider|internal|upstream|unavailable|didn't go through|try again/i.test(haystack)) return { kind: "provider", said }
+  if (CREDIT_WEAK_RE.test(haystack)) return { kind: "credit", said }
+  if (PROVIDER_RE.test(haystack)) return { kind: "provider", said }
   if (status === 402) return { kind: "credit", said }
   return { kind: "rate", said }
 }
 
-function rejectionResponse(kind, status, said) {
+/**
+ * 网关按错误体文案分类 429（retry-after 头不参与判定）：
+ * - credit 体必须同时命中 creditWords + brokeWords → 立即透传不重试；
+ * - rate 体必须含 rate/limit 且不含 credit 词 → 指数退避重试。
+ */
+function rejectionResponse(kind, status, said, { retryAfter } = {}) {
   if (kind === "provider") {
     return errorResponse(
       CODES.PROVIDER_ERROR,
       `AgentOne 上游临时故障：${said || `HTTP ${status}`}（已按网关故障处理，可直接重试或换账号）`,
       502,
-      retryAfterHeaders(3)
+      retryAfterHeaders(retryAfter ?? 3)
     )
   }
   if (kind === "credit") {
     return errorResponse(
       CODES.CREDITS_EXHAUSTED,
-      `AgentOne credits 已用尽（余额不足，请充值）：${said || `HTTP ${status}`}`,
+      `AgentOne credits 已用尽：账号额度/余额不足，请充值（insufficient balance / credits exhausted）：${said || `HTTP ${status}`}`,
       429,
-      retryAfterHeaders(3600)
+      retryAfterHeaders(retryAfter ?? 3600)
     )
   }
-  return errorResponse(CODES.RATE_LIMITED, `AgentOne 限流：${said || `HTTP ${status}`}`, 429, retryAfterHeaders(5))
+  return errorResponse(
+    CODES.RATE_LIMITED,
+    `AgentOne 限流（rate limit / user_rate_limit_exceeded）：${said || `HTTP ${status}`}`,
+    429,
+    retryAfterHeaders(retryAfter ?? 60)
+  )
 }
 
 export function normalizeModel(payload) {
@@ -149,9 +161,15 @@ export function createRelay({
       }
     }
 
-    const headers = sanitizeHeaders(init.headers ?? request?.headers)
+    if (isChat && !token) {
+      return errorResponse(CODES.NOT_SIGNED_IN, "AgentOne 还没有登录：请先在插件里登录一次", 401)
+    }
+
+    const headers = mergeHeaders(request?.headers, init.headers)
     if (token) headers.set("authorization", `Bearer ${token}`)
     for (const [key, value] of Object.entries(clientHeaders ?? {})) headers.set(key, value)
+
+    const signal = init.signal ?? request?.signal
 
     let res
     try {
@@ -159,10 +177,11 @@ export function createRelay({
         ...init,
         method,
         headers,
+        ...(signal ? { signal } : {}),
         ...(method === "GET" || method === "HEAD" ? {} : { body }),
       })
     } catch (error) {
-      if (init?.signal?.aborted) throw error
+      if (signal?.aborted) throw error
       return errorResponse(CODES.NETWORK, `连接 AgentOne 失败：${errorText(error)}`, 502, retryAfterHeaders(2))
     }
 
@@ -174,14 +193,32 @@ export function createRelay({
 
 export async function normalizeResponse(res, { stream = false, modelFixup = true, idleTimeoutMs = SSE_IDLE_TIMEOUT_MS } = {}) {
   const contentType = String(res.headers?.get?.("content-type") ?? "")
+  const status = res.status
 
   if (contentType.toLowerCase().includes("text/event-stream")) {
     if (!res.body) return errorResponse(CODES.UPSTREAM, "上游返回了空的流", 502, retryAfterHeaders(2))
-    if (!modelFixup) return res
-    return new Response(sseStreamWithModelFixup(res.body, { idleTimeoutMs }), {
-      status: res.status,
-      headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache" },
-    })
+    if (stream) {
+      if (!modelFixup) return res
+      return new Response(sseStreamWithModelFixup(res.body, { idleTimeoutMs }), {
+        status,
+        headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache" },
+      })
+    }
+    // 调用方要的是非流式：把 SSE 聚合成一个 chat.completion，别让 SDK 去解析事件流。
+    let text = ""
+    try {
+      text = await res.text()
+    } catch {
+      text = ""
+    }
+    const folded = sseTextToCompletion(text)
+    if (folded) return jsonResponse(rewriteModelInPayload(folded, modelFixup), status === 200 ? 200 : status)
+    const payload = parseJson(text)
+    if (payload?.error) {
+      const kind = classifyRejection(status, text, payload)
+      return rejectionResponse(kind.kind, status, kind.said, { retryAfter: retryAfterOf(res.headers) })
+    }
+    return errorResponse(CODES.UPSTREAM, "上游返回了无法解析的事件流", 502, retryAfterHeaders(2))
   }
 
   if (/^(image|audio|video)\//i.test(contentType) || /octet-stream/i.test(contentType)) return res
@@ -193,7 +230,6 @@ export async function normalizeResponse(res, { stream = false, modelFixup = true
     text = ""
   }
   const payload = parseJson(text)
-  const status = res.status
 
   if (status === 200 || status === 201) {
     if (payload?.error) {
@@ -201,7 +237,7 @@ export async function normalizeResponse(res, { stream = false, modelFixup = true
         return errorResponse(CODES.MODEL_NOT_FOUND, upstreamMessage(payload, text) || "模型不可用", 404)
       }
       const kind = classifyRejection(502, text, payload)
-      return rejectionResponse(kind, 502, upstreamMessage(payload, text))
+      return rejectionResponse(kind.kind, 502, kind.said)
     }
     if (payload && Array.isArray(payload.choices)) {
       if (stream) {
@@ -226,22 +262,32 @@ export async function normalizeResponse(res, { stream = false, modelFixup = true
   }
 
   if (status === 402) {
-    const classification = classifyRejection(status, text, payload)
-    return rejectionResponse("credit", status, classification.said)
+    const kind = classifyRejection(status, text, payload)
+    return rejectionResponse("credit", status, kind.said, { retryAfter: retryAfterOf(res.headers, { fallback: 3600, cap: 3600 }) })
   }
 
   if (status === 429) {
-    const classification = classifyRejection(status, text, payload)
-    return rejectionResponse(classification.kind, status, classification.said)
+    const kind = classifyRejection(status, text, payload)
+    const cap = kind.kind === "credit" ? 3600 : 60
+    const fallback = kind.kind === "credit" ? 3600 : kind.kind === "provider" ? 3 : 60
+    return rejectionResponse(kind.kind, status, kind.said, { retryAfter: retryAfterOf(res.headers, { fallback, cap }) })
   }
 
-  if (status === 401 || status === 403) {
+  if (status === 401) return passthrough(text, status, contentType)
+
+  if (status === 403) {
+    // 上游把内部故障也写成 403 provider_error：那不是权限问题，别让宿主搁置模型/账号。
+    const kind = classifyRejection(status, text, payload)
+    if (kind.kind === "provider" || kind.kind === "credit") {
+      return rejectionResponse(kind.kind, status, kind.said, { retryAfter: retryAfterOf(res.headers, { fallback: kind.kind === "credit" ? 3600 : 3, cap: kind.kind === "credit" ? 3600 : 60 }) })
+    }
     return passthrough(text, status, contentType)
   }
 
   if (status >= 500) {
-    if (payload?.error) return passthrough(text, status, contentType)
-    return errorResponse(CODES.UPSTREAM, `AgentOne 网关错误：HTTP ${status}`, 502, retryAfterHeaders(3))
+    const retryAfter = retryAfterOf(res.headers, { fallback: 3 })
+    if (payload?.error) return passthrough(text, status, contentType, retryAfterHeaders(retryAfter))
+    return errorResponse(CODES.UPSTREAM, `AgentOne 网关错误：HTTP ${status}`, 502, retryAfterHeaders(retryAfter))
   }
 
   return passthrough(text, status, contentType)
@@ -256,7 +302,7 @@ function jsonResponse(payload, status) {
   return new Response(JSON.stringify(payload), { status, headers: { "content-type": "application/json; charset=utf-8" } })
 }
 
-function passthrough(text, status, contentType) {
+function passthrough(text, status, contentType, extraHeaders = {}) {
   const type = contentType || (parseJson(text) ? "application/json; charset=utf-8" : "text/plain; charset=utf-8")
-  return new Response(text, { status, headers: { "content-type": type } })
+  return new Response(text, { status, headers: { "content-type": type, ...extraHeaders } })
 }

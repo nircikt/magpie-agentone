@@ -34,7 +34,11 @@ function clampPct(value) {
 export function usageFromCustomer(state) {
   const customer = state && typeof state === "object" && !Array.isArray(state) ? state : {}
   const sub = Array.isArray(customer.active_subscriptions) ? customer.active_subscriptions.find((item) => item && typeof item === "object") ?? null : null
-  const meters = Array.isArray(customer.active_meters) ? customer.active_meters.filter((item) => item && typeof item === "object") : []
+  const active = !sub || String(sub.status ?? "active").toLowerCase() === "active"
+  // 非 active 订阅的 meter 不再算“现额度”，否则过期套餐会盖住当前余额。
+  const meters = (Array.isArray(customer.active_meters) ? customer.active_meters : []).filter(
+    (item) => item && typeof item === "object" && active
+  )
 
   const periodEnd = isoOr(sub?.current_period_end ?? meters[0]?.current_period_end)
   const amount = num(sub?.amount)
@@ -95,6 +99,7 @@ export function usageFromCustomer(state) {
     ...(name || email ? { user: name || email } : {}),
     ...(periodEnd ? { until: periodEnd } : {}),
     ...(sub ? { renew: sub.cancel_at_period_end ? "off" : "auto" } : {}),
+    ...(active ? {} : { error: "订阅已失效，请检查账号状态" }),
     windows,
   }
 }
@@ -109,12 +114,21 @@ export function createUsageReader({
   now = () => Date.now(),
   ttlSuccess = USAGE_CACHE_MS,
   ttlFailure = USAGE_CACHE_FAIL_MS,
+  signal,
+  timeout,
+  maxEntries = 8,
 } = {}) {
   const cache = new Map()
   const inflight = new Map()
 
   const remember = (token, result, ok) => {
     cache.set(token, { at: now(), ttl: ok ? ttlSuccess : ttlFailure, result })
+    // 令牌轮换后旧条目不能无限堆积：按写入时间淘汰最老的。
+    while (cache.size > maxEntries) {
+      const oldest = cache.keys().next().value
+      if (oldest === undefined) break
+      cache.delete(oldest)
+    }
   }
   const fresh = (token) => {
     const hit = cache.get(token)
@@ -123,7 +137,7 @@ export function createUsageReader({
   }
 
   return async function readUsage(token) {
-    if (!token) return { windows: [], error: "没有登录态", signIn: "expired" }
+    if (!token) return { windows: [], error: "没有登录态", signIn: "kept" }
     const hit = fresh(token)
     if (hit) return hit
     if (inflight.has(token)) return inflight.get(token)
@@ -131,7 +145,7 @@ export function createUsageReader({
     const job = (async () => {
       let result
       try {
-        const res = await readCustomerState(token, { fetchImpl, origin })
+        const res = await readCustomerState(token, { fetchImpl, origin, signal, timeout })
         if (res.status === 401 || res.status === 403) {
           result = { windows: [], error: "AgentOne 登录已失效，请重新登录", signIn: "expired" }
           remember(token, result, false)

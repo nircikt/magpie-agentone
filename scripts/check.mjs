@@ -91,7 +91,43 @@ check("SSE 空闲看门狗", () => {
   const source = read("src/sse.mjs")
   assert(source.includes("idleTimer"), "没有空闲计时器")
   assert(source.includes("reader.cancel"), "没有 early cancel")
-  return "idleTimer + cancel"
+  assert(source.includes("isPayloadLine(line)"), "心跳注释帧仍会重置看门狗")
+  return "idleTimer + cancel + 只认 data 帧"
+})
+
+check("非流式遇 SSE 会折回 JSON", () => {
+  const relay = read("src/relay.mjs")
+  const sse = read("src/sse.mjs")
+  assert(relay.includes("sseTextToCompletion"), "relay 未聚合非流式 SSE")
+  assert(sse.includes("export function sseTextToCompletion"), "缺聚合函数")
+  return "sseTextToCompletion"
+})
+
+check("429 文案命中宿主分类词", () => {
+  const relay = read("src/relay.mjs")
+  assert(/rate limit/.test(relay), "限流文案缺 rate limit")
+  assert(/余额不足/.test(relay), "额度文案缺 余额不足")
+  assert(relay.includes("retryAfterOf"), "未透传上游 Retry-After")
+  return "rate limit / 余额不足 + retryAfterOf"
+})
+
+check("续期记录保留 uid", () => {
+  const source = read("src/session.mjs")
+  const block = source.slice(source.indexOf("export function renewalRecord"))
+  assert(block.includes("who.uid"), "renewalRecord 丢了 uid，账号守卫会失效")
+  return "renewalRecord.uid"
+})
+
+check("Windows 凭据未命中也缓存", () => {
+  const source = read("src/local.mjs")
+  assert(source.includes("storeWindowsMiss"), "缺负缓存，会反复 spawn")
+  return "命中/未命中都缓存 30s"
+})
+
+check("usage 缓存有界", () => {
+  const source = read("src/usage.mjs")
+  assert(source.includes("maxEntries"), "缓存无上限，令牌轮换会堆积")
+  return "maxEntries 淘汰"
 })
 
 check("usage 缓存与 inflight 去重", () => {
