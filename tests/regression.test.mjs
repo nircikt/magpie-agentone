@@ -917,3 +917,77 @@ test("sseTextToCompletion：stop+tool_calls 折回也纠正为 tool_calls", () =
   const textOnly='data: {"id":"x","choices":[{"index":0,"delta":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
   assert.equal(sseTextToCompletion(textOnly).choices[0].finish_reason,"stop")
 })
+
+// ── 第十六轮：控制面读体超时取消 / 流式空回答补错误帧 ────────────────────
+
+test("控制面响应体超时会真正取消上游流并解锁", async () => {
+  let cancelled = 0
+  const stream = new ReadableStream({
+    start(c) { c.enqueue(new TextEncoder().encode('{"user":')) },
+    cancel() { cancelled++ },
+  })
+  const res = new Response(stream, { status: 200, headers: { "content-type": "application/json" } })
+  await assert.rejects(
+    () => request("https://x.test/api", { fetchImpl: async () => res, timeout: 120, retryNetwork: false }),
+    (e) => e.code === CODES.TIMEOUT
+  )
+  assert.equal(cancelled, 1)
+  assert.equal(res.body.locked, false)
+})
+
+test("控制面 5xx 重试与读失败口径不回归", async () => {
+  let calls = 0
+  const out = await request("https://x.test/api", {
+    fetchImpl: async () => (++calls === 1
+      ? new Response("boom", { status: 503 })
+      : new Response('{"ok":true}', { status: 200, headers: { "content-type": "application/json" } })),
+    retryNetwork: true,
+  })
+  assert.equal(out.status, 200)
+  assert.equal(calls, 2)
+  const broken = new Response(new ReadableStream({ start(c) { c.error(new Error("boom")) } }), { status: 200 })
+  await assert.rejects(
+    () => request("https://x.test/api", { fetchImpl: async () => broken, retryNetwork: false }),
+    (e) => e.code === CODES.NETWORK
+  )
+})
+
+test("流式空回答不再静默成功：错误帧排在 [DONE] 之前", async () => {
+  const out = await normalizeResponse(sse("data: [DONE]\n\n"), { stream: true, idleTimeoutMs: 2000 })
+  assert.equal(out.status, 200)
+  const text = await out.text()
+  const errAt = text.indexOf('"code":"upstream_error"')
+  const doneAt = text.indexOf("[DONE]")
+  assert.ok(errAt >= 0, `缺错误帧：${text}`)
+  assert.ok(doneAt > errAt, `错误帧必须排在 [DONE] 之前：${text}`)
+})
+
+test("只有心跳没有正文的流也补错误帧", async () => {
+  const out = await normalizeResponse(sse(": ping\n\ndata: [DONE]\n\n"), { stream: true, idleTimeoutMs: 2000 })
+  const text = await out.text()
+  assert.match(text, /upstream_error/)
+  assert.match(text, /\[DONE\]/)
+})
+
+test("正常回答流只补一个 [DONE]，且杀掉结束标记后的注入帧", async () => {
+  const out = await normalizeResponse(
+    sse('data: {"id":"x","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\ndata: {"choices":[{"index":0,"delta":{"content":"INJECT"},"finish_reason":"stop"}]}\n\n'),
+    { stream: true, idleTimeoutMs: 2000 }
+  )
+  const text = await out.text()
+  assert.match(text, /"content":"ok"/)
+  assert.doesNotMatch(text, /INJECT/)
+  assert.doesNotMatch(text, /upstream_error/)
+  assert.equal((text.match(/\[DONE\]/g) ?? []).length, 1)
+})
+
+test("流内错误帧原样透传且不再重复补错误", async () => {
+  const out = await normalizeResponse(
+    sse('data: {"error":{"message":"model not found: gpt-4o"}}\n\ndata: [DONE]\n\n'),
+    { stream: true, idleTimeoutMs: 2000 }
+  )
+  const text = await out.text()
+  assert.match(text, /model not found/)
+  assert.equal((text.match(/upstream_error/g) ?? []).length, 0)
+  assert.equal((text.match(/\[DONE\]/g) ?? []).length, 1)
+})

@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## 1.0.16
+
+第十六轮全面自检（两条路径口径矩阵比对，发现 2 项真缺陷并修复）：
+
+- **控制面读体超时同样没取消上游流（连接泄漏）**：`src/http.mjs` 的 `once()` 里先 `res.text()` 再 `res.body.cancel()`，与上一轮在 relay 修的是同一缺陷类 —— `text()` 已锁住 body，`cancel()` 只拿到 rejected promise。实测 `cancelled:0, locked:true`；改为显式 `getReader()` 读 + 超时 `reader.cancel()` + `releaseLock()` 后 `cancelled:1, locked:false`。影响 `/api/auth/*` 全部控制面请求（登录校验、设备码、额度）。
+- **流式空回答仍算成功（静默空流）**：上游返回 200 SSE 但只有 `[DONE]`/心跳/usage 时，非流式路径折 502 `upstream_error`（第十二轮已修），流式路径却把空流当 200 成功透传 —— 宿主会显示「无回答」且不重试。现在流式收尾时若一条回答帧都没有，补 `{"error":{"code":"upstream_error"}}` 帧；并改为由本插件统一发 `[DONE]`，保证错误帧永远排在它之前（客户端读到 `[DONE]` 就停）。同时把 `[DONE]` 之后的内容帧一律丢弃。
+
+质量门：**116 个单测 + 68 项静态自查全绿**。
 ## 1.0.15
 
 第十五轮全面自检（上一轮独立复查留下的 4 项，全部实测确认为真缺陷并修复）：

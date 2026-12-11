@@ -399,8 +399,11 @@ check("控制面请求用 race 兜住吞信号的 fetch", () => {
   assert(source.includes("const TIMED_OUT = Symbol"), "缺超时哨兵")
   assert((source.match(/await Promise\.race\(\[(?:pending|reading), deadline\]\)/g) ?? []).length === 2, "连接与读体都要 race")
   assert(source.includes("Promise.resolve(pending).catch(() => {})"), "迟到的 fetch 失败没接住")
-  assert(source.includes("Promise.resolve(res.body?.cancel?.()).catch(() => {})"), "cancel 的拒绝没接住")
-  return "连接 + 读体双 race"
+  // 读体超时必须用显式 reader 才能真取消：res.text() 锁住 body 后 cancel 只会拿到 rejected promise。
+  assert(source.includes("res.body?.getReader?.()"), "读体超时缺显式 reader")
+  assert(source.includes("Promise.resolve(bodyReader?.cancel?.()).catch(() => {})"), "cancel 的拒绝没接住")
+  assert(source.includes("bodyReader?.releaseLock?.()"), "取消后未解锁 body")
+  return "连接 + 读体双 race · reader.cancel"
 })
 
 check("authorize 秒回：本机导入不在 authorize 里跑子进程", () => {

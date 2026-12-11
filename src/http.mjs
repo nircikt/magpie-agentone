@@ -88,13 +88,34 @@ async function once(url, { method, body, token, headers, timeout, fetchImpl, sig
     if (res === TIMED_OUT) {
       throw new AgentOneError(CODES.TIMEOUT, `请求 ${shortUrl(url)} 超时（${Math.round(ms / 1000)}s）`)
     }
-    const reading = safeText(res)
+    // 响应体必须用显式 reader 读：res.text() 会锁住 body，超时后的 body.cancel()
+    // 只能拿到 rejected promise，上游流一直挂着（实测 cancelled:0 / locked:true）。
+    let bodyReader = null
+    const reading = (async () => {
+      bodyReader = res.body?.getReader?.() ?? null
+      if (!bodyReader) return await safeText(res)
+      const decoder = new TextDecoder()
+      let out = ""
+      try {
+        for (;;) {
+          const { done, value } = await bodyReader.read()
+          if (done) break
+          out += decoder.decode(value, { stream: true })
+        }
+        out += decoder.decode()
+        return out
+      } catch {
+        return null
+      }
+    })()
     text = await Promise.race([reading, deadline])
     if (text === TIMED_OUT) {
-      // body 已被 text() 锁住时 cancel() 返回的是「拒绝的 promise」，不是同步抛：
-      // 不接住就会变成 unhandledRejection 把宿主带走。
+      // 真正取消底层流并解锁，别让上游连接跟着进程活到超时。
       try {
-        Promise.resolve(res.body?.cancel?.()).catch(() => {})
+        Promise.resolve(bodyReader?.cancel?.()).catch(() => {})
+        try {
+          bodyReader?.releaseLock?.()
+        } catch {}
       } catch {}
       throw new AgentOneError(CODES.TIMEOUT, `请求 ${shortUrl(url)} 的响应体超时（${Math.round(ms / 1000)}s）`)
     }

@@ -14,6 +14,18 @@ export function isPayloadLine(line) {
   return text.startsWith("data:")
 }
 
+/** 一帧是否携带「回答」：正文、推理、工具调用任一非空才算。usage/空 choices 不算。 */
+export function frameHasAnswer(frame) {
+  const choice = Array.isArray(frame?.choices) ? frame.choices[0] : null
+  if (!choice || typeof choice !== "object") return false
+  const delta = choice.delta ?? choice.message ?? null
+  if (!delta || typeof delta !== "object") return false
+  if (typeof delta.content === "string" && delta.content.trim()) return true
+  if (typeof delta.reasoning_content === "string" && delta.reasoning_content.trim()) return true
+  if (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) return true
+  return false
+}
+
 export function sseStreamWithModelFixup(upstream, { model = MODEL_ID, idleTimeoutMs = SSE_IDLE_TIMEOUT_MS, onIdle, rewrite = true } = {}) {
   if (!upstream || typeof upstream.getReader !== "function") return upstream
   const fixLine = (line) => (rewrite ? rewriteModelLine(line) : line)
@@ -24,10 +36,29 @@ export function sseStreamWithModelFixup(upstream, { model = MODEL_ID, idleTimeou
   let pending = ""
   let idleTimer = null
   let closed = false
+  // 流式也必须守住「没有回答不算成功」：上游 200 只回一个 [DONE] 时，
+  // 静默 200 空流会让宿主显示「无回答」还当成功、也不重试。收尾时补一个错误帧。
+  let sawAnswer = false
+  let sawError = false
+  let sawDone = false
 
   const closeReader = () => {
     try {
       reader.cancel().catch(() => {})
+    } catch {}
+  }
+
+  const noteFrame = (line) => {
+    const text = String(line ?? "").trim()
+    if (!text.startsWith("data:")) return
+    const body = text.slice(5).trim()
+    if (!body || body === "[DONE]") return
+    try {
+      const frame = JSON.parse(body)
+      if (frame && typeof frame === "object") {
+        if (frame.error) sawError = true
+        else if (frameHasAnswer(frame)) sawAnswer = true
+      }
     } catch {}
   }
 
@@ -70,9 +101,24 @@ export function sseStreamWithModelFixup(upstream, { model = MODEL_ID, idleTimeou
             // 冲刷解码器里残留的多字节尾巴，否则最后一个字符可能被吞掉。
             pending += decoder.decode()
             if (pending) {
+              noteFrame(pending)
               controller.enqueue(encoder.encode(fixLine(pending)))
               pending = ""
             }
+            // 一条回答帧都没有（只有 [DONE]/心跳/usage）：补错误帧，别让宿主把空流当成功。
+            if (!sawAnswer && !sawError) {
+              try {
+                controller.enqueue(
+                  encoder.encode(
+                    `data: ${JSON.stringify({ error: { message: "上游事件流没有给出任何回答（正文/工具调用/推理都为空）", type: "upstream_error", code: "upstream_error" } })}\n\n`
+                  )
+                )
+              } catch {}
+            }
+            // 上游的 [DONE] 已被吞掉：统一由这里补发，保证它永远排在错误帧之后。
+            try {
+              controller.enqueue(encoder.encode("data: [DONE]\n\n"))
+            } catch {}
             try {
               controller.close()
             } catch {}
@@ -85,8 +131,19 @@ export function sseStreamWithModelFixup(upstream, { model = MODEL_ID, idleTimeou
           while ((idx = pending.indexOf("\n")) >= 0) {
             const line = pending.slice(0, idx)
             pending = pending.slice(idx + 1)
+            // [DONE] 由我们自己在收尾时发：必须排在「无回答」错误帧之后，
+            // 否则客户端读到 [DONE] 就停了，永远看不到那条错误。
+            if (/^data:\s*\[DONE\]\s*$/i.test(line.trim())) {
+              sawDone = true
+              continue
+            }
+            // 结束标记之后的内容帧是畸形注入：不再转发。
+            if (sawDone) continue
             // 只有真正的 data 帧才续命：否则「200 + 只有 keepalive」会永久挂住。
-            if (isPayloadLine(line)) armIdle(controller)
+            if (isPayloadLine(line)) {
+              armIdle(controller)
+              noteFrame(line)
+            }
             if (!line.trim()) {
               controller.enqueue(encoder.encode("\n"))
               continue
