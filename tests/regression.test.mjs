@@ -13,6 +13,9 @@ import { finiteTimeout, request } from "../src/http.mjs"
 import { AUTHORIZE_BUDGET_MS, DEVICE_CODE_TIMEOUT_MS, REFRESH_BUDGET_MS, REFRESH_VERIFY_TIMEOUT_MS } from "../src/constants.mjs"
 import { AgentOneProviderPlugin } from "../index.mjs"
 
+const json = (payload) => new Response(JSON.stringify(payload), { status: 200, headers: { "content-type": "application/json" } })
+
+
 const TOKEN = "A".repeat(32)
 const bodyOf = (res) => res.json()
 
@@ -797,4 +800,40 @@ test("被取消的额度读取不写失败缓存", async () => {
   assert.equal(calls,2)
   assert.equal(second.error,undefined)
   assert.equal(second.windows.length,1)
+})
+
+// ── 第十二轮：空壳 message 不是回答 ────────────────────────────────────
+
+test("choices 非空但 message 是空壳时折 502（非流式）", async () => {
+  for (const message of [{role:"assistant",content:""},{role:"assistant",content:null},{role:"assistant"}]) {
+    const payload={id:"x",choices:[{index:0,message,finish_reason:"stop"}]}
+    const res=await normalizeResponse(json(payload),{stream:false})
+    assert.equal(res.status,502,JSON.stringify(message))
+    assert.equal((await res.json()).error.code,CODES.UPSTREAM)
+  }
+})
+
+test("choices 非空但 message 是空壳时折 502（流式）", async () => {
+  const payload={id:"x",choices:[{index:0,message:{role:"assistant",content:""},finish_reason:"stop"}]}
+  const res=await normalizeResponse(json(payload),{stream:true})
+  assert.equal(res.status,502)
+})
+
+test("只有推理或只有工具调用仍然算回答", async () => {
+  const reasoning={id:"x",choices:[{index:0,message:{role:"assistant",reasoning_content:"想一下"},finish_reason:"stop"}]}
+  const res=await normalizeResponse(json(reasoning),{stream:false})
+  assert.equal(res.status,200)
+  assert.equal((await res.json()).choices[0].message.reasoning_content,"想一下")
+  const tool={id:"x",choices:[{index:0,message:{role:"assistant",tool_calls:[{id:"c1",type:"function",function:{name:"f",arguments:"{}"}}]},finish_reason:"tool_calls"}]}
+  const res2=await normalizeResponse(json(tool),{stream:true})
+  assert.equal(res2.status,200)
+})
+
+test("SSE 折回空正文也折 502", async () => {
+  const body='data: {"id":"x","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+  const res=await normalizeResponse(new Response(body,{status:200,headers:{"content-type":"text/event-stream"}}),{stream:false})
+  assert.equal(res.status,502)
+  const ok='data: {"id":"x","choices":[{"index":0,"delta":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+  const res2=await normalizeResponse(new Response(ok,{status:200,headers:{"content-type":"text/event-stream"}}),{stream:false})
+  assert.equal(res2.status,200)
 })

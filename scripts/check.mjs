@@ -518,6 +518,16 @@ check("usage 第三参 signal 生效且取消不污染缓存", () => {
   return "第三参 + 取消不缓存"
 })
 
+check("空壳 message 折 502", () => {
+  const relay = read("src/relay.mjs")
+  assert(relay.includes("function messageHasAnswer(message)"), "缺少空壳判断")
+  assert(relay.includes("typeof message.reasoning_content === \"string\""), "只认正文，推理不算回答")
+  assert(relay.includes("Array.isArray(message.tool_calls)"), "只认正文，工具调用不算回答")
+  assert(relay.includes("上游返回了空回答（choices 非空但 message 没有正文/工具调用/推理）"), "非流式路径没拦空壳")
+  assert(relay.includes("上游事件流没有给出任何回答"), "SSE 折回路径没拦空壳")
+  return "正文/推理/工具三形态都算回答"
+})
+
 let passed = 0
 for (const item of checks) {
   console.log(`${item.ok ? "✔" : "✖"} ${item.name} —— ${item.detail}`)

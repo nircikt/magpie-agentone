@@ -122,6 +122,15 @@ function parseJson(text) {
   }
 }
 
+/** 空 choices 不是回答；choices 非空但 message 里没有正文/工具/推理同样不是回答。 */
+function messageHasAnswer(message) {
+  if (!message || typeof message !== "object") return false
+  if (typeof message.content === "string" && message.content.trim()) return true
+  if (typeof message.reasoning_content === "string" && message.reasoning_content.trim()) return true
+  if (Array.isArray(message.tool_calls) && message.tool_calls.length > 0) return true
+  return false
+}
+
 export function classifyRejection(status, text, payload) {
   const said = upstreamMessage(payload, text)
   const type = String(payload?.error?.type ?? payload?.error?.code ?? "")
@@ -338,7 +347,13 @@ export async function normalizeResponse(res, { stream = false, modelFixup = true
     if (read.failed) return errorResponse(CODES.NETWORK, "上游事件流读到一半连接中断", 504, retryAfterHeaders(2))
     const text = read.text
     const folded = sseTextToCompletion(text)
-    if (folded && !folded.error) return jsonResponse(rewriteModelInPayload(folded, modelFixup), 200)
+    if (folded && !folded.error) {
+      // 折出来没有正文/工具/推理也不是回答：别让宿主显示「无回答」还当成功。
+      if (!messageHasAnswer(folded.choices?.[0]?.message)) {
+        return errorResponse(CODES.UPSTREAM, "上游事件流没有给出任何回答（正文/工具调用/推理都为空）", 502, retryAfterHeaders(2))
+      }
+      return jsonResponse(rewriteModelInPayload(folded, modelFixup), 200)
+    }
     const payload = folded?.error ? folded : parseJson(text)
     if (payload?.error) {
       const said = upstreamMessage(payload, text)
@@ -377,6 +392,11 @@ export async function normalizeResponse(res, { stream = false, modelFixup = true
       // 空 choices 不是回答：200 会让宿主显示「无回答」，流式调用还会收到非 SSE 的 JSON 正文。
       if (payload.choices.length === 0) {
         return errorResponse(CODES.UPSTREAM, "上游返回了空 choices（没有任何回答）", 502, retryAfterHeaders(2))
+      }
+      // 空 choices 之外还有第二形态：choices 非空但 message 是空壳（无正文/无工具/无推理）。
+      // 照原样 200 会让宿主显示「无回答」还当成功，流式调用更是收到一堆空帧。
+      if (!messageHasAnswer(payload.choices[0]?.message)) {
+        return errorResponse(CODES.UPSTREAM, "上游返回了空回答（choices 非空但 message 没有正文/工具调用/推理）", 502, retryAfterHeaders(2))
       }
       if (stream) {
         const frames = contentToSse(payload)

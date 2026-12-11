@@ -1,5 +1,15 @@
 # CHANGELOG
 
+## 1.0.12
+
+第十二轮全面自检（空壳回答拦截），修 1 项：
+
+- **choices 非空但 message 是空壳时仍当成功 200**：`normalizeResponse` 之前只拦「空 choices」，没拦第二形态 —— 上游返回 `choices:[{message:{role:"assistant",content:""}}]`（或 `content:null`、或连 `content` 键都没有）时，非流式直接回 **200 空正文**、流式照发空帧，宿主显示「无回答」却当成功，重试逻辑也不会触发。这与 1.0.8 修的空 choices 是同一缺陷类的第二处。现在正文、推理（`reasoning_content`）、工具调用（`tool_calls`）三者全空即折 **502 upstream_error**；非流式 JSON 与 SSE 折回两条路径都拦。复现→修复：`{msg:{role:"assistant",content:""}}` 非流式 `200 content:""` → `502 upstream_error`；流式 `200 空帧` → `502`；`{content:null}`、`{}` 同折 502；SSE 折回空正文 `502`。
+
+另外复核：仅推理、仅工具调用仍正确保留 200（它们是有效回答，不算空壳）。
+
+质量门：**102 个单测 + 67 项静态自查全绿**。
+
 ## 1.0.11
 
 第十一轮全面自检（对照官方契约逐钩子核对第三参与取消语义），修 2 项：
