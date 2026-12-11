@@ -1,5 +1,12 @@
 # CHANGELOG
 
+## 1.0.18
+
+第十七轮自检修复 2 项（均有修复前/修复后可复现数据）：
+
+- **流式透传没纠正 `finish_reason:"stop"` + `tool_calls`**：第十三轮只在合成 SSE / SSE 折回两条路径修过，透传路径漏了。实测同一帧「透传=stop、折叠=tool_calls」，宿主会把带工具调用的回复当纯文本、丢掉整个 `tool_calls`。现在流式透传也做定点纠正（只改 `stop`→`tool_calls`，不动上游帧其它字段；纯文本帧与已是 `tool_calls` 的帧保持原样）。
+- **Windows 凭据读取遇到 PowerShell 非零退出就放弃**：`powershell` 存在但 `Add-Type` 失败（退出码 1）时直接返回 null，不再试 `pwsh`。实测修复前 `calls:["powershell"] / tokenFound:false`，修复后 `calls:["powershell","pwsh"] / tokenFound:true`；`powershell` 成功时仍只 spawn 一次。
+- 质量门加到 **124 个单测 + 70 项静态自查**。
 ## 1.0.17
 
 第十六轮补充（1.0.16 装机实测 `magpie provider test agentone` 连续两次失败，抓到更深的真缺陷）：

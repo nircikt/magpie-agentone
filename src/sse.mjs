@@ -28,6 +28,32 @@ export function frameHasAnswer(frame) {
   return false
 }
 
+/**
+ * 流式透传时也要纠正 `finish_reason:"stop"` + tool_calls：
+ * 第十三轮已在合成/折叠两条路径修过，透传漏了，实测同一帧透传仍是 stop、
+ * 折叠却是 tool_calls —— 宿主会把带工具调用的回复当成纯文本，丢掉整个 tool_calls。
+ * 只做定点字符串替换，保留上游帧其余字段原样，不整帧重序列化。
+ */
+export function fixToolCallFinishLine(line) {
+  const text = String(line ?? "").trim()
+  if (!text.startsWith("data:")) return line
+  const body = text.slice(5).trim()
+  if (!body || body === "[DONE]") return line
+  let frame
+  try {
+    frame = JSON.parse(body)
+  } catch {
+    return line
+  }
+  if (!frame || typeof frame !== "object" || !Array.isArray(frame.choices)) return line
+  const withTools = frame.choices.some((choice) => {
+    const calls = choice?.delta?.tool_calls ?? choice?.message?.tool_calls
+    return Array.isArray(calls) && calls.length > 0
+  })
+  if (!withTools) return line
+  return line.replace(/"finish_reason"\s*:\s*"stop"/, '"finish_reason":"tool_calls"')
+}
+
 export function sseStreamWithModelFixup(upstream, { model = MODEL_ID, idleTimeoutMs = SSE_IDLE_TIMEOUT_MS, onIdle, rewrite = true } = {}) {
   if (!upstream || typeof upstream.getReader !== "function") return upstream
   const fixLine = (line) => (rewrite ? rewriteModelLine(line) : line)
@@ -150,7 +176,7 @@ export function sseStreamWithModelFixup(upstream, { model = MODEL_ID, idleTimeou
               controller.enqueue(encoder.encode("\n"))
               continue
             }
-            controller.enqueue(encoder.encode(`${fixLine(line)}\n`))
+            controller.enqueue(encoder.encode(`${fixLine(fixToolCallFinishLine(line))}\n`))
           }
         }
       }

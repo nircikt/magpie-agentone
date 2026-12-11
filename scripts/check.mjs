@@ -551,7 +551,18 @@ check("stop+tool_calls 纠正为 tool_calls", () => {
   const sse = read("src/sse.mjs")
   assert(sse.includes('hasToolCalls && finishRaw === "stop" ? "tool_calls"'), "contentToSse 没纠正显式 stop")
   assert(sse.includes('if (tools.size && finishOut === "stop") finishOut = "tool_calls"'), "sseTextToCompletion 没纠正显式 stop")
-  return "两条路径都纠正"
+  assert(sse.includes("fixToolCallFinishLine(line)"), "流式透传路径没纠正显式 stop")
+  assert(sse.includes('return line.replace(/"finish_reason"\\s*:\\s*"stop"/'), "纠正不是定点替换，可能破坏上游帧")
+  assert(sse.includes("if (!withTools) return line"), "纯文本帧被误改")
+  return "合成/折叠/透传三条路径都纠正"
+})
+
+check("Windows 凭据 PowerShell 失败要回退下一个 shell", () => {
+  const local = read("src/local.mjs")
+  assert(local.includes('const attempt = await exec(candidate, args, { env })'), "没有逐个候选 spawn")
+  assert(local.includes("if (attempt?.code === 0 && !attempt?.missing)"), "非 0 退出仍被当成成功而提前 break")
+  assert(local.includes("notes.push(`${candidate} 退出码 ${attempt?.code}"), "失败原因没记录")
+  return "powershell 非 0 退出 → pwsh 兜底"
 })
 
 let passed = 0

@@ -1029,3 +1029,59 @@ test("合成 SSE 保留 reasoning_details（伪流式路径不丢推理块）", 
   const frames = contentToSse(REASONING_ONLY_JSON)
   assert.ok(frames.some((f) => Array.isArray(f.choices[0]?.delta?.reasoning_details)))
 })
+
+// ── 第十七轮：流式透传工具调用纠正 / PowerShell 非零退出回退 ──────────────
+
+test("流式透传的 stop+tool_calls 也纠正为 tool_calls", async () => {
+  const frame = {
+    id: "x",
+    model: "agent-one-auto",
+    choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: "c1", type: "function", function: { name: "f", arguments: "{}" } }] }, finish_reason: "stop" }],
+  }
+  const text = `data: ${JSON.stringify(frame)}\n\ndata: [DONE]\n\n`
+  const out = await normalizeResponse(sse(text), { stream: true, idleTimeoutMs: 2000 })
+  const body = (await out.text()).split("\n\n")[0]
+  const first = JSON.parse(body.slice(5))
+  assert.equal(first.choices[0].finish_reason, "tool_calls")
+  assert.equal(first.choices[0].delta.tool_calls.length, 1)
+  // 与另外两条路径口径一致
+  assert.equal(sseTextToCompletion(text).choices[0].finish_reason, "tool_calls")
+})
+
+test("流式透传不改纯文本 stop，也不重复纠正已经是 tool_calls 的帧", async () => {
+  const textOnly = 'data: {"id":"x","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+  const t = await (await normalizeResponse(sse(textOnly), { stream: true, idleTimeoutMs: 2000 })).text()
+  assert.equal(JSON.parse(t.split("\n\n")[0].slice(5)).choices[0].finish_reason, "stop")
+  const tools = 'data: {"id":"x","choices":[{"index":0,"delta":{"tool_calls":[{"index":0}]},"finish_reason":"tool_calls"}]}\n\ndata: [DONE]\n\n'
+  const u = await (await normalizeResponse(sse(tools), { stream: true, idleTimeoutMs: 2000 })).text()
+  assert.equal(JSON.parse(u.split("\n\n")[0].slice(5)).choices[0].finish_reason, "tool_calls")
+})
+
+test("powershell 存在但退出码非 0 时回退 pwsh", async () => {
+  const calls = []
+  const blob = Buffer.from("A".repeat(32), "utf16le").toString("base64")
+  const run = async (file) => {
+    calls.push(file)
+    if (file === "powershell") return { code: 1, stdout: "", stderr: "Add-Type : cannot compile" }
+    if (file === "pwsh") return { code: 0, stdout: `AGENT_ONE_API_KEY.dev.agent-one|${blob}`, stderr: "" }
+    return { code: -1, stdout: "", stderr: "", missing: true }
+  }
+  resetLocalCache()
+  const out = await importLocalToken({ platform: "win32", run, env: {}, home: "C:/none", windowsCache: false })
+  assert.deepEqual(calls, ["powershell", "pwsh"])
+  assert.equal(out.token, "A".repeat(32))
+})
+
+test("powershell 跑成功时只 spawn 一次，不浪费 pwsh", async () => {
+  const calls = []
+  const blob = Buffer.from("A".repeat(32), "utf16le").toString("base64")
+  const run = async (file) => {
+    calls.push(file)
+    if (file === "powershell") return { code: 0, stdout: `AGENT_ONE_API_KEY.dev.agent-one|${blob}`, stderr: "" }
+    return { code: -1, stdout: "", stderr: "", missing: true }
+  }
+  resetLocalCache()
+  const out = await importLocalToken({ platform: "win32", run, env: {}, home: "C:/none", windowsCache: false })
+  assert.deepEqual(calls, ["powershell"])
+  assert.equal(out.token, "A".repeat(32))
+})

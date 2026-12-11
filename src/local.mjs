@@ -275,22 +275,22 @@ async function fromWindowsCredential(exec, notes, baseEnv, signal) {
   const env = { ...(baseEnv ?? process.env), MAGPIE_AGENTONE_TARGETS: targetsOf().join(";") }
 
   let res = null
-  let shell = "powershell"
+  let shell = ""
   for (const candidate of ["powershell", "pwsh"]) {
     if (signal?.aborted) return null
-    res = await exec(candidate, args, { env })
-    if (res.code !== -1 && !res.missing) {
+    const attempt = await exec(candidate, args, { env })
+    res = attempt ?? res
+    // 只有跑成功才停：powershell 存在但 Add-Type 失败（退出码非 0）时，
+    // 必须继续试 pwsh，否则用户机器上有可用的 pwsh 也被判「本机没有登录态」。
+    if (attempt?.code === 0 && !attempt?.missing) {
       shell = candidate
       break
     }
-    notes.push(`找不到 ${candidate}`)
+    if (attempt?.missing) notes.push(`找不到 ${candidate}`)
+    else notes.push(`${candidate} 退出码 ${attempt?.code}${trimError(attempt?.stderr)}`)
   }
-  if (!res || (res.code === -1 && res.missing)) {
+  if (!res || res.code !== 0) {
     notes.push("没有可用的 PowerShell，无法读取 Windows 凭据管理器")
-    return null
-  }
-  if (res.code !== 0) {
-    notes.push(`${shell} 退出码 ${res.code}${trimError(res.stderr)}`)
     return null
   }
 
