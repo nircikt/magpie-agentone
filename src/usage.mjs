@@ -104,7 +104,7 @@ export function usageFromCustomer(state) {
     windows.push({
       name: "Credits",
       balance,
-      unit: "Credits",
+      unit: "credits",
       display: `${fmt(balance)} credits`,
       aside: false,
     })

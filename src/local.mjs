@@ -14,8 +14,11 @@ const RUN_TIMEOUT_MS = 15_000
 const WINDOWS_CACHE_MS = 30_000
 
 export function targetsOf(services = SECRET_SERVICES, keys = SECRET_KEYS) {
+  // 非数组入参（null/数字/对象）会让 for...of 抛：兜回默认列表。
+  const svc = Array.isArray(services) ? services : SECRET_SERVICES
+  const ks = Array.isArray(keys) ? keys : SECRET_KEYS
   const out = []
-  for (const service of services) for (const key of keys) out.push(`${key}.${service}`)
+  for (const service of svc) for (const key of ks) out.push(`${key}.${service}`)
   return out
 }
 

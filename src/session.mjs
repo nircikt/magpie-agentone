@@ -35,7 +35,9 @@ export async function verifySession(token, { fetchImpl = globalThis.fetch, origi
   return { ok: false, status: res.status, reason: CODES.UPSTREAM, session, user }
 }
 
-export function accountOf({ user, session } = {}) {
+export function accountOf(input) {
+  // 显式传 null 时默认参数 {} 不生效、解构会抛：先归一成对象。
+  const { user, session } = input && typeof input === "object" ? input : {}
   const email = typeof user?.email === "string" ? user.email.trim() : ""
   const name = typeof user?.name === "string" ? user.name.trim() : ""
   const uid = typeof user?.id === "string" ? user.id.trim() : ""

@@ -160,7 +160,7 @@ check("GET/HEAD 不带 body", () => {
 
 check("非 200 的 SSE 也分类", () => {
   const source = read("src/relay.mjs")
-  assert(source.includes("if (isSse && !payload)"), "非 200 事件流未折出错误体")
+  assert(source.includes("if ((isSse || sseShaped(text)) && !payload)"), "非 200 事件流未折出错误体")
   return "isSse && !payload → fold"
 })
 
@@ -552,9 +552,27 @@ check("stop+tool_calls 纠正为 tool_calls", () => {
   assert(sse.includes('hasToolCalls && finishRaw === "stop" ? "tool_calls"'), "contentToSse 没纠正显式 stop")
   assert(sse.includes('if (usableTools.length && finishOut === "stop") finishOut = "tool_calls"'), "sseTextToCompletion 没纠正显式 stop")
   assert(sse.includes("fixToolCallFinishLine(line)"), "流式透传路径没纠正显式 stop")
-  assert(sse.includes('return line.replace(/"finish_reason"\\s*:\\s*"stop"/'), "纠正不是定点替换，可能破坏上游帧")
-  assert(sse.includes("if (!withTools) return line"), "纯文本帧被误改")
+  assert(sse.includes('choice.finish_reason = "tool_calls"'), "透传纠正没逐 choice 改写 finish")
+  assert(sse.includes("if (!changed) return line"), "纯文本帧被误改")
   return "合成/折叠/透传三条路径都纠正"
+})
+
+check("SSE 配错头按正文形状兜底 / 畸形入参不抛", () => {
+  const relay = read("src/relay.mjs")
+  const sse = read("src/sse.mjs")
+  const errors = read("src/errors.mjs")
+  const http = read("src/http.mjs")
+  const session = read("src/session.mjs")
+  const local = read("src/local.mjs")
+  assert(relay.includes("function sseShaped("), "没有 SSE 正文形状兜底")
+  assert(relay.includes("sseResponseFromText"), "配错头的流式没套看门狗")
+  assert(sse.includes('typeof line !== "string"'), "rewriteModelLine 没防非字符串")
+  assert(errors.includes('typeof seconds === "number" || typeof seconds === "string"'), "retryAfterHeaders 没防 Symbol")
+  assert(errors.includes("options ?? {}"), "retryAfterSeconds 没防 null opts")
+  assert(http.includes('typeof value === "number" || typeof value === "string"'), "finiteTimeout 没防 Symbol")
+  assert(session.includes('input && typeof input === "object" ? input : {}'), "accountOf 没防 null")
+  assert(local.includes("Array.isArray(services)"), "targetsOf 没防非数组")
+  return "SSE 形状兜底 + 六处畸形入参防护"
 })
 
 check("伪流式残缺槽位过滤 / 顶层数组请求体不篡改", () => {
@@ -585,7 +603,7 @@ check("畸形 choices / 残缺 tool_call 不冒充回答", () => {
   assert(relay.includes('payload.object === "chat.completion"'), "chat.completion 缺 choices 没检查")
   assert(sse.includes(".filter((v) => v.id || v.function.name)"), "残缺 tool_call 槽位没被过滤")
   assert(relay.includes("some((c) => c && typeof c === \"object\" && (c.id || c.function?.name))"), "messageHasAnswer 仍把空槽位当回答")
-  assert(sse.includes('delta.tool_calls.some((c) => c && typeof c === "object")'), "frameHasAnswer 仍把空槽位当回答")
+  assert(sse.includes('delta.tool_calls.some((c) => c && typeof c === "object" && (c.id || c.function?.name))'), "frameHasAnswer 仍把空槽位当回答")
   return "畸形 choices 折 502、残缺槽位不算回答、合法工具调用不受影响"
 })
 

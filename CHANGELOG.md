@@ -1,5 +1,21 @@
 # CHANGELOG
 
+## 1.0.23
+
+第二十二轮穷尽式自检（全模块逐行 + 1100 组状态码×内容类型×正文×流式矩阵 + 34 函数×15 畸形输入），一次修完 4 类真缺陷 + 6 处健壮性漏洞：
+
+真缺陷：
+- **残缺 tool_call 槽位流式假成功**：`frameHasAnswer` 把 null/`{}`/`{function:5}` 当回答，纯垃圾槽的流不补错误帧（实测假 200）。现与折叠/合成路径同口径，按 id||function.name 判可用。
+- **finish_reason 纠正误触发/错修**：`fixToolCallFinishLine` 整行 replace 第一个 stop——多 choice 时错修纯文本 choice、漏修工具 choice，残缺槽也触发。现逐 choice 判定改写，只动「带可用 tool_call 且 stop」的 choice。
+- **空串 finish_reason 原样输出**：`contentToSse` 用 `??` 让 `""` 漏网，宿主当成未结束。现用 `||` 落到默认值。
+- **SSE 正文配错 content-type 假成功**：上游把事件流配成 application/json/text/plain 时头部判不出，「只有 [DONE]」「纯残缺槽」passthrough 成 200。现按正文形状（data: 行）兜底，流式套看门狗、非流式折叠。
+
+健壮性（畸形入参不再抛 TypeError）：
+- `rewriteModelLine` 防非字符串；`accountOf` 防 null；`retryAfterHeaders`/`finiteTimeout` 防 Symbol；`retryAfterSeconds` 防 null opts；`targetsOf` 防非数组；`finiteTimeout(NaN,NaN)` 不再返回 NaN。
+- 额度钱包窗口 unit 统一小写 credits。
+
+质量门加到 **144 个单测 + 75 项静态自查**。矩阵 1100 组 0 抛异常、纯函数 fuzz 0 抛。
+
 ## 1.0.22
 
 第二十一轮自检修复 2 项（均有修复前/后数据）：

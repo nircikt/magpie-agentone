@@ -352,6 +352,46 @@ function combineSignals(caller, inner) {
   return merged.signal
 }
 
+/** 正文是否长成 SSE（data: 行开头）：上游配错 content-type 时也要按事件流处理，不能 passthrough 假成功。 */
+function sseShaped(text) {
+  return /^\s*data:/m.test(String(text ?? ""))
+}
+
+/** 把已读出的 SSE 正文折成非流式响应（与头部声明 event-stream 的路径同口径）。 */
+function foldSseText(text, modelFixup) {
+  const folded = sseTextToCompletion(text)
+  if (folded && !folded.error) {
+    if (!messageHasAnswer(folded.choices?.[0]?.message)) {
+      return errorResponse(CODES.UPSTREAM, "上游事件流没有给出任何回答（正文/工具调用/推理都为空）", 502, retryAfterHeaders(2))
+    }
+    return jsonResponse(rewriteModelInPayload(folded, modelFixup), 200)
+  }
+  const payload = folded?.error ? folded : parseJson(text)
+  if (payload?.error) {
+    const said = upstreamMessage(payload, text)
+    if (MODEL_UNAVAILABLE_RE.test(said)) {
+      return errorResponse(CODES.MODEL_NOT_FOUND, said || "模型不可用", 404)
+    }
+    const kind = classifyRejection(502, said, payload)
+    return rejectionResponse(kind.kind, 502, kind.said)
+  }
+  return errorResponse(CODES.UPSTREAM, "上游返回了无法解析的事件流", 502, retryAfterHeaders(2))
+}
+
+/** 把已缓冲的 SSE 正文重新套上看门狗/纠错流（content-type 配错但调用方要流式时用）。 */
+function sseResponseFromText(text, status, { modelFixup, idleTimeoutMs }) {
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(text))
+      controller.close()
+    },
+  })
+  return new Response(sseStreamWithModelFixup(body, { idleTimeoutMs, rewrite: modelFixup }), {
+    status,
+    headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache" },
+  })
+}
+
 export async function normalizeResponse(res, { stream = false, modelFixup = true, idleTimeoutMs = SSE_IDLE_TIMEOUT_MS } = {}) {
   const contentType = String(res.headers?.get?.("content-type") ?? "")
   const status = res.status
@@ -373,27 +413,7 @@ export async function normalizeResponse(res, { stream = false, modelFixup = true
       return errorResponse(CODES.TIMEOUT, `上游 ${Math.round(idleTimeoutMs / 1000)} 秒没有吐完事件流正文`, 504, retryAfterHeaders(3))
     }
     if (read.failed) return errorResponse(CODES.NETWORK, "上游事件流读到一半连接中断", 504, retryAfterHeaders(2))
-    const text = read.text
-    const folded = sseTextToCompletion(text)
-    if (folded && !folded.error) {
-      // 折出来没有正文/工具/推理也不是回答：别让宿主显示「无回答」还当成功。
-      if (!messageHasAnswer(folded.choices?.[0]?.message)) {
-        return errorResponse(CODES.UPSTREAM, "上游事件流没有给出任何回答（正文/工具调用/推理都为空）", 502, retryAfterHeaders(2))
-      }
-      return jsonResponse(rewriteModelInPayload(folded, modelFixup), 200)
-    }
-    const payload = folded?.error ? folded : parseJson(text)
-    if (payload?.error) {
-      // 和非流式 200 路径同口径：模型不可用折 404 model_not_found，
-      // 否则 SSE 折出的 error 落到 classifyRejection 兜底成 rate_limited，宿主反复重试却不搁置模型。
-      const said = upstreamMessage(payload, text)
-      if (MODEL_UNAVAILABLE_RE.test(said)) {
-        return errorResponse(CODES.MODEL_NOT_FOUND, said || "模型不可用", 404)
-      }
-      const kind = classifyRejection(502, said, payload)
-      return rejectionResponse(kind.kind, 502, kind.said)
-    }
-    return errorResponse(CODES.UPSTREAM, "上游返回了无法解析的事件流", 502, retryAfterHeaders(2))
+    return foldSseText(read.text, modelFixup)
   }
 
   if (/^(image|audio|video)\//i.test(contentType) || /octet-stream/i.test(contentType)) return res
@@ -405,9 +425,15 @@ export async function normalizeResponse(res, { stream = false, modelFixup = true
   // 读失败不是「上游给了空响应」：那是连接中断，按可重试的网络错误上报。
   if (read.failed) return errorResponse(CODES.NETWORK, "上游响应体读到一半连接中断", 504, retryAfterHeaders(2))
   const text = read.text
+  // 上游把 SSE 正文配成 application/json / text/plain 时，头部判不出事件流：
+  // 按正文形状兜底，否则「只有 [DONE]」「纯残缺槽」会 passthrough 成 200 假成功。
+  if ((status === 200 || status === 201) && !isSse && sseShaped(text)) {
+    if (stream) return sseResponseFromText(text, status, { modelFixup, idleTimeoutMs })
+    return foldSseText(text, modelFixup)
+  }
   let payload = parseJson(text)
   // 非 200 的事件流：错误也装在 SSE 帧里，不折出来就会按上游原文分类（额度耗尽被当限流无限重试）。
-  if (isSse && !payload) {
+  if ((isSse || sseShaped(text)) && !payload) {
     const folded = sseTextToCompletion(text)
     if (folded?.error) payload = folded
   }

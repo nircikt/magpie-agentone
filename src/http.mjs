@@ -10,8 +10,9 @@ function jsonHeaders() {
 const MAX_TIMEOUT_MS = 2_147_483_647
 
 export function finiteTimeout(value, fallback) {
-  const parsed = Number(value)
-  if (!Number.isFinite(parsed) || parsed <= 0) return Math.min(MAX_TIMEOUT_MS, Math.max(1_000, fallback))
+  // Symbol/对象会让 Number() 抛 TypeError：只接受 number/string，其余走 fallback。
+  const parsed = typeof value === "number" || typeof value === "string" ? Number(value) : NaN
+  if (!Number.isFinite(parsed) || parsed <= 0) return Math.min(MAX_TIMEOUT_MS, Math.max(1_000, Number(fallback) || 0))
   return Math.min(MAX_TIMEOUT_MS, Math.max(1_000, parsed))
 }
 

@@ -3,11 +3,11 @@ import test from "node:test"
 import { readFileSync } from "node:fs"
 import { CODES, deviceTokenError, retryAfterHeaders, retryAfterOf, retryAfterSeconds } from "../src/errors.mjs"
 import { classifyRejection, createRelay, normalizeResponse, prepareChatBody } from "../src/relay.mjs"
-import { isPayloadLine, sseTextToCompletion, sseStreamWithModelFixup, contentToSse } from "../src/sse.mjs"
+import { isPayloadLine, sseTextToCompletion, sseStreamWithModelFixup, contentToSse, frameHasAnswer, fixToolCallFinishLine, rewriteModelLine } from "../src/sse.mjs"
 import { normalizeSecret, tokenOf } from "../src/token.mjs"
 import { renewalRecord, verifySession, accountOf } from "../src/session.mjs"
 import { waitForDeviceToken } from "../src/device.mjs"
-import { defaultRun, resetLocalCache, importLocalToken } from "../src/local.mjs"
+import { defaultRun, resetLocalCache, importLocalToken, targetsOf } from "../src/local.mjs"
 import { createUsageReader, num, usageFromCustomer } from "../src/usage.mjs"
 import { finiteTimeout, request } from "../src/http.mjs"
 import { AUTHORIZE_BUDGET_MS, DEVICE_CODE_TIMEOUT_MS, REFRESH_BUDGET_MS, REFRESH_VERIFY_TIMEOUT_MS } from "../src/constants.mjs"
@@ -1240,4 +1240,62 @@ test("parseJson 顶层数组返回 null（响应侧走 passthrough 行为不变�
   )
   assert.equal(res.status, 200)
   assert.deepEqual(await res.json(), [{ id: "m1" }])
+})
+
+// ── 第二十二轮：穷尽自检（残缺槽假成功 / finish 逐 choice / 空串 finish / SSE 配错头 / 健壮性）──
+
+test("frameHasAnswer 不把残缺 tool 槽当回答", () => {
+  assert.equal(frameHasAnswer({ choices: [{ delta: { tool_calls: [null, {}, { function: 5 }] } }] }), false)
+  assert.equal(frameHasAnswer({ choices: [{ delta: { tool_calls: [{ id: "c1", function: { name: "f" } }] } }] }), true)
+})
+
+test("纯残缺槽流式补错误帧，不假成功", async () => {
+  const text = 'data: {"choices":[{"delta":{"tool_calls":[null,{},{"function":5}]}}]}\n\ndata: [DONE]\n\n'
+  const wrapped = sseStreamWithModelFixup(new Response(text).body, { idleTimeoutMs: 2000 })
+  const out = await new Response(wrapped).text()
+  assert.ok(out.includes('"error"'), out)
+  assert.ok(out.trimEnd().endsWith("data: [DONE]"), out)
+})
+
+test("fixToolCallFinishLine 逐 choice 纠正：工具 choice 改、纯文本 choice 不改、残缺槽不触发", () => {
+  const multi = 'data: {"choices":[{"delta":{"tool_calls":[{"id":"c1","function":{"name":"f"}}]},"finish_reason":"stop"},{"delta":{"content":"x"},"finish_reason":"stop"}]}'
+  const fixed = JSON.parse(fixToolCallFinishLine(multi).slice(5).trim())
+  assert.equal(fixed.choices[0].finish_reason, "tool_calls")
+  assert.equal(fixed.choices[1].finish_reason, "stop")
+  const garbage = 'data: {"choices":[{"delta":{"tool_calls":[null]},"finish_reason":"stop"}]}'
+  assert.equal(fixToolCallFinishLine(garbage), garbage)
+})
+
+test("contentToSse 空串 finish_reason 落到默认值", () => {
+  const frames = contentToSse({ id: "x", choices: [{ message: { content: "hi" }, finish_reason: "" }] })
+  assert.equal(frames[0].choices[0].finish_reason, "stop")
+})
+
+test("SSE 正文配错 content-type 也按事件流处理（不 passthrough 假成功）", async () => {
+  const doneOnly = "data: [DONE]\n\n"
+  for (const type of ["application/json", "text/plain"]) {
+    const nonStream = await normalizeResponse(new Response(doneOnly, { status: 200, headers: { "content-type": type } }), { stream: false, idleTimeoutMs: 300 })
+    assert.equal(nonStream.status, 502, type)
+    const streamRes = await normalizeResponse(new Response(doneOnly, { status: 200, headers: { "content-type": type } }), { stream: true, idleTimeoutMs: 300 })
+    const out = await streamRes.text()
+    assert.ok(out.includes('"error"'), `${type}: ${out}`)
+  }
+  // 配错头的正常 SSE 回答仍能折出/透传
+  const answer = 'data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+  const ok = await normalizeResponse(new Response(answer, { status: 200, headers: { "content-type": "application/json" } }), { stream: false, idleTimeoutMs: 300 })
+  assert.equal(ok.status, 200)
+  assert.equal((await ok.json()).choices[0].message.content, "hi")
+})
+
+test("健壮性：null/Symbol/非数组入参不抛异常", () => {
+  assert.doesNotThrow(() => rewriteModelLine(null))
+  assert.doesNotThrow(() => rewriteModelLine(Symbol("s")))
+  assert.doesNotThrow(() => accountOf(null))
+  assert.deepEqual(accountOf(null), { accountId: "", uid: "" })
+  assert.doesNotThrow(() => retryAfterHeaders(Symbol("s")))
+  assert.doesNotThrow(() => finiteTimeout(Symbol("s"), 20000))
+  assert.equal(finiteTimeout(NaN, NaN), 1000)
+  assert.doesNotThrow(() => targetsOf(null))
+  assert.ok(targetsOf(null).length > 0)
+  assert.doesNotThrow(() => retryAfterSeconds("5", null))
 })

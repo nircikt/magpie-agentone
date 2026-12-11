@@ -3,7 +3,7 @@ import { MODEL_ID, SSE_IDLE_TIMEOUT_MS } from "./constants.mjs"
 const MODEL_FIELD_RE = /"model"\s*:\s*"[^"]*"/g
 
 export function rewriteModelLine(line) {
-  if (!line.includes('"model"')) return line
+  if (typeof line !== "string" || !line.includes('"model"')) return line
   return line.replace(MODEL_FIELD_RE, `"model":"${MODEL_ID}"`)
 }
 
@@ -24,7 +24,9 @@ export function frameHasAnswer(frame) {
   if (typeof delta.reasoning_content === "string" && delta.reasoning_content.trim()) return true
   // AgentOne 实际用的是 reasoning_details（数组），不是 OpenAI 的 reasoning_content。
   if (Array.isArray(delta.reasoning_details) && delta.reasoning_details.length > 0) return true
-  if (Array.isArray(delta.tool_calls) && delta.tool_calls.some((c) => c && typeof c === "object")) return true
+  // 残缺槽位（null / {} / {function:5} / id 和 name 全空）不算回答：与折叠路径
+  // usableTools、合成路径 usableCalls 同口径，否则纯垃圾槽的流会被当成功（无错误帧）。
+  if (Array.isArray(delta.tool_calls) && delta.tool_calls.some((c) => c && typeof c === "object" && (c.id || c.function?.name))) return true
   return false
 }
 
@@ -46,12 +48,22 @@ export function fixToolCallFinishLine(line) {
     return line
   }
   if (!frame || typeof frame !== "object" || !Array.isArray(frame.choices)) return line
-  const withTools = frame.choices.some((choice) => {
+  // 逐 choice 纠正：只有「带可用 tool_call 且 finish=stop」的 choice 才改。
+  // 之前整行 replace 第一个 "stop"：多 choice 时会错修纯文本 choice、漏修工具 choice；
+  // 残缺槽（[null]/[{}]）也不该触发。可用判据与折叠/合成路径同口径。
+  let changed = false
+  for (const choice of frame.choices) {
     const calls = choice?.delta?.tool_calls ?? choice?.message?.tool_calls
-    return Array.isArray(calls) && calls.length > 0
-  })
-  if (!withTools) return line
-  return line.replace(/"finish_reason"\s*:\s*"stop"/, '"finish_reason":"tool_calls"')
+    const usable = Array.isArray(calls) && calls.some((c) => c && typeof c === "object" && (c.id || c.function?.name))
+    if (usable && choice.finish_reason === "stop") {
+      choice.finish_reason = "tool_calls"
+      changed = true
+    }
+  }
+  if (!changed) return line
+  // 保留 data: 前缀与原帧全部字段，只重序列化被纠正的帧。
+  const prefix = text.slice(0, text.indexOf("data:") + 5)
+  return `${prefix} ${JSON.stringify(frame)}`
 }
 
 export function sseStreamWithModelFixup(upstream, { model = MODEL_ID, idleTimeoutMs = SSE_IDLE_TIMEOUT_MS, onIdle, rewrite = true } = {}) {
@@ -267,7 +279,8 @@ export function contentToSse(payload, { id, model = MODEL_ID } = {}) {
   // 只有工具调用时不能报 stop：宿主会当成「已结束的纯文本回复」而丢掉 tool_calls。
   // 上游不规范时会给 "stop"+tool_calls（OpenAI 规范此场景必须是 "tool_calls"），一并纠正。
   const hasToolCalls = Boolean(delta.tool_calls)
-  const finishRaw = choice.finish_reason ?? (hasToolCalls ? "tool_calls" : "stop")
+  // 空串/ null / undefined 的 finish_reason 都要落到默认值：原样输出 "" 会让宿主当成未结束。
+  const finishRaw = choice.finish_reason || (hasToolCalls ? "tool_calls" : "stop")
   const finishOut = hasToolCalls && finishRaw === "stop" ? "tool_calls" : finishRaw
   frames.push({ ...base, choices: [{ index: 0, delta, finish_reason: finishOut }] })
   if (payload.usage) frames.push({ ...base, choices: [], usage: payload.usage })

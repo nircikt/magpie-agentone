@@ -35,7 +35,8 @@ export function errorResponse(code, message, status = 400, extraHeaders = {}) {
 }
 
 export function retryAfterHeaders(seconds = 3) {
-  const parsed = Number(seconds)
+  // Symbol/对象会让 Number() 抛 TypeError：只接受 number/string，其余回退默认。
+  const parsed = typeof seconds === "number" || typeof seconds === "string" ? Number(seconds) : NaN
   const safe = Number.isFinite(parsed) && parsed > 0 ? parsed : 3
   return { "retry-after": String(Math.max(1, Math.round(safe))) }
 }
@@ -44,7 +45,9 @@ export function retryAfterHeaders(seconds = 3) {
  * 上游 Retry-After 归一：数字秒只走数字分支（不被 Date.parse 误解析），
  * 非数字才试 HTTP-date；缺失/0/负/非法回退 fallback。统一 clamp 到 [1, cap]。
  */
-export function retryAfterSeconds(raw, { fallback = 60, cap = 60, now = Date.now() } = {}) {
+export function retryAfterSeconds(raw, options = {}) {
+  // options 显式传 null 时解构会抛：兜成 {}。
+  const { fallback = 60, cap = 60, now = Date.now() } = options ?? {}
   const text = String(raw ?? "").trim()
   const clamp = (value) => Math.min(cap, Math.max(1, Math.round(value)))
   if (!text) return clamp(fallback)
