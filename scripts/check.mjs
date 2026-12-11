@@ -437,6 +437,37 @@ check("续期：同串滑动延长要回写，预算到点掐孤儿", () => {
   return "同串续期 + 取消传导"
 })
 
+check("聊天首字节也用 race（宿主吞 AbortSignal）", () => {
+  const source = read("src/relay.mjs")
+  assert(source.includes('const CONNECT_TIMED_OUT = Symbol'), "缺连接超时哨兵")
+  assert(source.includes("await Promise.race([pending, deadline])"), "聊天 fetch 没 race")
+  assert(source.includes("Promise.resolve(pending).catch(() => {})"), "迟到的 fetch 失败没接住")
+  return "relay fetch 也 race"
+})
+
+check("403 不透传给宿主（风控/内部故障不是权限终局）", () => {
+  const source = read("src/relay.mjs")
+  const branch = source.slice(source.indexOf("if (status === 403) {"), source.indexOf("if (status >= 500)"))
+  assert(!branch.includes("passthrough(text, status, contentType)"), "403 仍有透传出口")
+  assert(branch.includes('rejectionResponse("rate"'), "限流 403 没折 429")
+  assert(branch.includes('rejectionResponse("provider"'), "无理由 403 没折 502")
+  return "403 → 429/502"
+})
+
+check("200 空 choices 不当回答", () => {
+  const source = read("src/relay.mjs")
+  assert(source.includes("if (payload.choices.length === 0) {"), "空 choices 仍报 200")
+  assert(source.includes("上游返回了空 choices"), "缺空 choices 文案")
+  return "空 choices → 502"
+})
+
+check("伪流式 tool_calls 带 index", () => {
+  const source = read("src/sse.mjs")
+  assert(source.includes("delta.tool_calls = message.tool_calls.map"), "tool_calls 原样搬运")
+  assert(source.includes("Number.isInteger(call?.index) ? call.index : i"), "index 没兜底/没保留上游值")
+  return "index 补齐且保留上游值"
+})
+
 let passed = 0
 for (const item of checks) {
   console.log(`${item.ok ? "✔" : "✖"} ${item.name} —— ${item.detail}`)

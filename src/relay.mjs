@@ -16,6 +16,7 @@ const CREDIT_WEAK_RE = /积分|quota|余额|balance|credits?\b/i
 const PROVIDER_RE = /provider|internal|upstream|unavailable|didn't go through|try again/i
 
 const HOP_HEADERS = ["content-length", "content-encoding", "transfer-encoding", "connection", "keep-alive"]
+const CONNECT_TIMED_OUT = Symbol("agentone-connect-timeout")
 
 export function readBodyText(body) {
   if (body == null) return ""
@@ -239,15 +240,20 @@ export function createRelay({
     // 首字节看门狗：上游 TCP 黑洞时 fetch 会永久挂住，而 SSE 看门狗要等响应头才启动。
     const controller = new AbortController()
     let timedOut = false
-    const timer = setTimeout(() => {
-      timedOut = true
-      controller.abort(new Error("connect timeout"))
-    }, connectMs)
+    let timer
+    // 宿主可能吞掉 AbortSignal（契约明写）：只 abort 不 race，聊天请求也会永久挂死。
+    const deadline = new Promise((resolve) => {
+      timer = setTimeout(() => {
+        timedOut = true
+        controller.abort(new Error("connect timeout"))
+        resolve(CONNECT_TIMED_OUT)
+      }, connectMs)
+    })
     const combined = combineSignals(signal, controller.signal)
 
     let res
     try {
-      res = await fetchImpl(url, {
+      const pending = fetchImpl(url, {
         ...init,
         method,
         headers,
@@ -255,6 +261,17 @@ export function createRelay({
         // GET/HEAD 带 body 会被 fetch 直接拒绝，init 里的残留必须显式清掉。
         ...(method === "GET" || method === "HEAD" ? { body: undefined } : { body }),
       })
+      // 超时胜出后迟到的 fetch 失败不能变成 unhandledRejection。
+      Promise.resolve(pending).catch(() => {})
+      res = await Promise.race([pending, deadline])
+      if (res === CONNECT_TIMED_OUT) {
+        return errorResponse(
+          CODES.TIMEOUT,
+          `AgentOne ${Math.round(connectMs / 1000)} 秒没有回应（连接/首字节超时）`,
+          504,
+          retryAfterHeaders(3)
+        )
+      }
     } catch (error) {
       if (signal?.aborted) throw error
       if (timedOut) {
@@ -356,6 +373,10 @@ export async function normalizeResponse(res, { stream = false, modelFixup = true
       return rejectionResponse(kind.kind, 502, kind.said)
     }
     if (payload && Array.isArray(payload.choices)) {
+      // 空 choices 不是回答：200 会让宿主显示「无回答」，流式调用还会收到非 SSE 的 JSON 正文。
+      if (payload.choices.length === 0) {
+        return errorResponse(CODES.UPSTREAM, "上游返回了空 choices（没有任何回答）", 502, retryAfterHeaders(2))
+      }
       if (stream) {
         const frames = contentToSse(payload)
         if (frames) {
@@ -397,7 +418,13 @@ export async function normalizeResponse(res, { stream = false, modelFixup = true
     if (kind.kind === "provider" || kind.kind === "credit") {
       return rejectionResponse(kind.kind, status, kind.said, { retryAfter: retryAfterOf(res.headers, { fallback: kind.kind === "credit" ? 3600 : 3, cap: kind.kind === "credit" ? 3600 : 60 }) })
     }
-    return passthrough(text, status, contentType)
+    // 空体/无法识别的 403 直接透传，宿主会当成权限终局搁置账号：明确限流词折 429，其余折 502 可重试。
+    const said = upstreamMessage(payload, text)
+    const haystack = `${String(payload?.error?.type ?? payload?.error?.code ?? "")} ${said}`
+    if (RATE_RE.test(haystack)) {
+      return rejectionResponse("rate", status, said, { retryAfter: retryAfterOf(res.headers, { fallback: 60, cap: 60 }) })
+    }
+    return rejectionResponse("provider", status, said || "HTTP 403（上游未说明原因）", { retryAfter: retryAfterOf(res.headers, { fallback: 3, cap: 60 }) })
   }
 
   if (status >= 500) {

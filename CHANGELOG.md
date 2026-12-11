@@ -1,5 +1,16 @@
 # CHANGELOG
 
+## 1.0.8
+
+第八轮全面自检（这次挖数据面：聊天请求的挂死、错误终局的分类、空回答、伪流式的字段完整性），再修 4 项，其中 1 项是**聊天请求永久挂死**：
+
+- **聊天请求在宿主 fetch 下永久挂死**：`createRelay` 的首字节看门狗只 `controller.abort()`，而宿主可能**吞掉 AbortSignal**（契约 line 368）—— 上一轮修了控制面，数据面同源的洞还在：上游 TCP 黑洞时整轮对话无限挂住，SSE 看门狗要等响应头才启动，根本轮不到它。现在 fetch 也走 `Promise.race` + resolve 哨兵，超时报 **504 timeout**，迟到的 fetch 失败被接住（不产生 unhandledRejection）。复现→修复：`HUNG（>2.5s 无响应）` → `504（1033ms）`。
+- **403 原样透传让宿主搁置账号**：403 分支只在命中 provider/credit 词时改写，**空体或无法识别的文案**（含裸 `Forbidden`）直接 `passthrough(403)` —— 宿主按权限终局搁置账号/模型，而 AgentOne 的 403 实际是风控/内部故障。现在明确限流词折 **429 rate_limited**，其余折 **502 provider_error**（可重试、账号保留）。复现→修复：空体 403 `403 → 502`；`too many requests` 的 403 `403 → 429`。
+- **200 + `choices: []` 被当成回答**：空 choices 直接 `jsonResponse(200)`，宿主显示「无回答」且不重试；更糟的是**流式调用**会收到 `application/json` 而不是 SSE，SDK 解析错位。现在一律折 **502 upstream_error「上游返回了空 choices（没有任何回答）」**。复现→修复：`200 application/json {"choices":[]}` → `502 upstream_error`（流式/非流式两种调用都修）。
+- **伪流式合成的 `tool_calls` 缺 `index`**：上游给非流式 JSON、调用方要流式时，`contentToSse` 把 `message.tool_calls` 原样塞进 `delta.tool_calls`，而非流式的 tool_calls **没有 `index`** —— OpenAI 流式 delta 规范要求该字段，宿主的增量累加会错位或丢调用。现在按下标补 `index`，上游自带的值保留。复现→修复：`indices:[null,null]` → `[0,1]`；上游 `index:7` 仍为 `7`。
+
+质量门：**88 个单测 + 60 项静态自查全绿**。
+
 ## 1.0.7
 
 第七轮全面自检（这次挖控制面请求的挂死、authorize 的秒回契约、续期语义、取消传导），再修 5 项，其中 1 项会让**登录/额度全部永久挂死**：

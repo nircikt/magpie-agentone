@@ -54,9 +54,16 @@ test("403 provider_error 转 502", async () => {
   assert.equal((await bodyOf(res)).error.code,CODES.PROVIDER_ERROR)
 })
 
-test("403 plain 透传", async () => {
-  const res = await normalizeResponse(new Response(JSON.stringify({error:{message:"Forbidden"}}),{status:403,headers:{"content-type":"application/json"}}))
-  assert.equal(res.status,403)
+test("403 不透传给宿主：无理由折 502，限流词折 429", async () => {
+  const plain = await normalizeResponse(new Response(JSON.stringify({error:{message:"Forbidden"}}),{status:403,headers:{"content-type":"application/json"}}))
+  // AgentOne 的 403 是风控/内部故障，不是权限终局：透传会让宿主搁置账号/模型。
+  assert.equal(plain.status,502)
+  assert.equal((await plain.json()).error.code,CODES.PROVIDER_ERROR)
+  const empty = await normalizeResponse(new Response("",{status:403}))
+  assert.equal(empty.status,502)
+  const rate = await normalizeResponse(new Response(JSON.stringify({error:{message:"too many requests, slow down"}}),{status:403,headers:{"content-type":"application/json"}}))
+  assert.equal(rate.status,429)
+  assert.equal((await rate.json()).error.code,CODES.RATE_LIMITED)
 })
 
 test("非流式遇 SSE 折成 completion", async () => {
@@ -621,4 +628,53 @@ test("refresh 预算到点掐掉在跑的读取，锁等工作收尾才放", asy
   assert.match(src,/controller\.abort\(new Error\("refresh budget"\)\)/)
   assert.match(src,/void work\.finally\(\(\) => refreshLocks\.delete\(key\)\)/)
   assert.match(src,/signal: controller\.signal/)
+})
+
+// ── 第八轮：数据面挂死 / 403 终局 / 空 choices / 流式 tool_calls index ──────
+
+test("聊天 relay 在吞信号的 fetch 下也有首字节截止时间", async () => {
+  const relay=createRelay({token:TOKEN,connectTimeoutMs:1000,fetchImpl:()=>new Promise(()=>{})})
+  const out=await Promise.race([
+    relay(CHAT,{method:"POST",body:chatBody}).then((r)=>r.status),
+    sleep(2500).then(()=>"HUNG"),
+  ])
+  assert.notEqual(out,"HUNG")
+  assert.equal(out,504)
+})
+
+test("聊天首字节超时不留 unhandledRejection", async () => {
+  const seen=[]
+  const onUnhandled=(reason)=>seen.push(String(reason?.message??reason))
+  process.on("unhandledRejection",onUnhandled)
+  try{
+    const relay=createRelay({token:TOKEN,connectTimeoutMs:1000,fetchImpl:()=>new Promise((_,reject)=>setTimeout(()=>reject(new Error("late-abort")),1200))})
+    await relay(CHAT,{method:"POST",body:chatBody})
+    await sleep(600)
+    await new Promise((r)=>setImmediate(r))
+  } finally { process.off("unhandledRejection",onUnhandled) }
+  assert.deepEqual(seen,[])
+})
+
+test("200 空 choices 不当回答上报", async () => {
+  for (const stream of [false,true]) {
+    const res=await normalizeResponse(new Response(JSON.stringify({id:"x",choices:[]}),{status:200,headers:{"content-type":"application/json"}}),{stream})
+    assert.equal(res.status,502)
+    assert.equal((await res.json()).error.code,CODES.UPSTREAM)
+  }
+})
+
+test("伪流式 tool_calls 必须带 index", () => {
+  const payload={id:"x",choices:[{index:0,message:{role:"assistant",content:null,tool_calls:[
+    {id:"c1",type:"function",function:{name:"get_weather",arguments:"{}"}},
+    {id:"c2",type:"function",function:{name:"get_time",arguments:"{}"}},
+  ]},finish_reason:"tool_calls"}]}
+  const calls=contentToSse(payload).flatMap((f)=>f.choices?.[0]?.delta?.tool_calls??[])
+  assert.deepEqual(calls.map((c)=>c.index),[0,1])
+  assert.deepEqual(calls.map((c)=>c.function.name),["get_weather","get_time"])
+})
+
+test("伪流式保留上游自带的 index", () => {
+  const payload={id:"x",choices:[{index:0,message:{tool_calls:[{index:7,id:"c",type:"function",function:{name:"f",arguments:"{}"}}]},finish_reason:null}]}
+  const calls=contentToSse(payload).flatMap((f)=>f.choices?.[0]?.delta?.tool_calls??[])
+  assert.equal(calls[0].index,7)
 })

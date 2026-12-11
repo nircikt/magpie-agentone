@@ -130,7 +130,14 @@ export function contentToSse(payload, { id, model = MODEL_ID } = {}) {
   }
   const delta = { role: "assistant" }
   if (typeof message.content === "string" && message.content) delta.content = message.content
-  if (Array.isArray(message.tool_calls) && message.tool_calls.length) delta.tool_calls = message.tool_calls
+  if (Array.isArray(message.tool_calls) && message.tool_calls.length) {
+    // 流式 delta 的 tool_calls 必须带 index（OpenAI 规范必需字段）：非流式 message 里没有，
+    // 直接搬过去宿主的增量累加会错位/丢调用。
+    delta.tool_calls = message.tool_calls.map((call, i) => ({
+      ...call,
+      index: Number.isInteger(call?.index) ? call.index : i,
+    }))
+  }
   // 只有工具调用时不能报 stop：宿主会当成「已结束的纯文本回复」而丢掉 tool_calls。
   frames.push({ ...base, choices: [{ index: 0, delta, finish_reason: choice.finish_reason ?? (delta.tool_calls ? "tool_calls" : "stop") }] })
   if (payload.usage) frames.push({ ...base, choices: [], usage: payload.usage })
