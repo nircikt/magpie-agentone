@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs"
 import {
   BASE,
   CLIENT_NAME,
+  DEVICE_CODE_TIMEOUT_MS,
   DEVICE_INTERVAL_S,
   ICON,
   MODEL_ID,
@@ -89,6 +90,8 @@ export const AgentOneProviderPlugin = async (_context = {}, options = {}) => {
       entry.website ??= WEBSITE
       entry.icon ??= ICON
       entry.maxConcurrency ??= 1
+      // 老版本留下的空条目也要补模型，否则卡片显示 0 models。
+      if (!entry.models || Object.keys(entry.models).length === 0) entry.models = modelsForConfig()
     },
 
     auth: {
@@ -101,7 +104,7 @@ export const AgentOneProviderPlugin = async (_context = {}, options = {}) => {
           type: "oauth",
           label: "浏览器登录",
           async authorize() {
-            const flow = await requestDeviceCode({ fetchImpl })
+            const flow = await requestDeviceCode({ fetchImpl, timeout: DEVICE_CODE_TIMEOUT_MS })
             return {
               url: flow.verificationUriComplete || flow.verificationUri,
               method: "auto",

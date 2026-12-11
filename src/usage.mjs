@@ -31,6 +31,8 @@ function clampPct(value) {
   return Math.min(100, Math.max(0, round2(value)))
 }
 
+const INTERVAL_LABEL = Object.freeze({ day: "day", week: "wk", month: "mo", year: "yr" })
+
 export function usageFromCustomer(state) {
   const customer = state && typeof state === "object" && !Array.isArray(state) ? state : {}
   const sub = Array.isArray(customer.active_subscriptions) ? customer.active_subscriptions.find((item) => item && typeof item === "object") ?? null : null
@@ -43,8 +45,11 @@ export function usageFromCustomer(state) {
   const periodEnd = isoOr(sub?.current_period_end ?? meters[0]?.current_period_end)
   const amount = num(sub?.amount)
   const currency = String(sub?.currency ?? "").trim().toUpperCase()
-  const interval = String(sub?.recurring_interval ?? "").trim() || "mo"
-  const plan = amount && amount > 0 ? `${currency || "USD"} ${amount}/${interval}` : "Free"
+  const intervalRaw = String(sub?.recurring_interval ?? "").trim().toLowerCase()
+  const interval = INTERVAL_LABEL[intervalRaw] ?? (intervalRaw || "mo")
+  // Polar 的 subscription.amount 是「最小货币单位」（cents）：10000 = $100，直接显示会放大 100 倍。
+  const major = amount === null ? null : round2(amount / 100)
+  const plan = major !== null && major > 0 ? `${currency || "USD"} ${fmt(major)}/${interval}` : "Free"
 
   let consumed = 0
   let credited = 0
@@ -146,8 +151,14 @@ export function createUsageReader({
       let result
       try {
         const res = await readCustomerState(token, { fetchImpl, origin, signal, timeout })
-        if (res.status === 401 || res.status === 403) {
+        // 只有 401 才是登录终局；403（额度接口权限/风控）按契约保持 kept，别打死账号。
+        if (res.status === 401) {
           result = { windows: [], error: "AgentOne 登录已失效，请重新登录", signIn: "expired" }
+          remember(token, result, false)
+          return result
+        }
+        if (res.status === 403) {
+          result = { windows: [], error: "额度接口暂时拒绝访问（HTTP 403），登录态保留", signIn: "kept" }
           remember(token, result, false)
           return result
         }

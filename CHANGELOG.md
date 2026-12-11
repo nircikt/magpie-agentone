@@ -1,5 +1,26 @@
 # CHANGELOG
 
+## 1.0.2
+
+第二轮全面自检（逐文件重读 + 契约逐条核对）又发现 12 个缺陷，全部修复并补回归：
+
+- **额度接口 403 被打成账号失效**（契约违背，最危险）：`usage()` 把 401 与 403 一起标 `signIn:"expired"`，而额度接口的 403 往往只是权限/风控。按契约 403 必须 `kept`。现在 401 → expired，403 → kept 并给出可读文案。
+- **聊天请求没有首字节超时**：SSE 看门狗要等响应头到达才启动，上游 TCP 黑洞时 `fetch` 会永久挂住。现在连接/首字节 45 秒上限 → 504 + `Retry-After`；响应头一到就清掉该计时器，长流交给 SSE 看门狗，取消信号用 `AbortSignal.any` 全程传导。
+- **非 200 的事件流错误没被分类**：上游把 429/403 错误也装进 SSE 帧时原样透传，宿主按上游原文分类（额度耗尽被当限流无限重试）。现在先折出错误体再走同一套分类。
+- **流中途错误被折成 200 正文**：`sseTextToCompletion` 在已有半句正文时丢弃错误帧，返回 200 + 截断内容 + `finish_reason:"stop"`（`provider test` 会假 ✓）。现在没有正常收尾就一律按错误上报。
+- **付费套餐金额放大 100 倍**：Polar 的 `subscription.amount` 是最小货币单位（cents），`1900` 被显示成 `USD 1900/month`。现在按 `/100` 折算并把周期缩写成 `mo`/`yr`（`USD 19/mo`）。
+- **`authorize()` 会卡住登录框**：申请设备码沿用 20 秒通用超时，而上游故障常拖 25–42 秒。现在设备码单独 8 秒上限，失败快速给文案。
+- **超时数值没有兜底**：`Math.max(1000, NaN)` 仍是 `NaN`，`setTimeout(NaN)` 等于 0 —— 请求刚发出就被自己掐断。现在 `finiteTimeout()` 拒绝 NaN/0/空串。
+- **GET/HEAD 会带上 body**：`...init` 里的残留 body 没清掉，`fetch` 直接抛「GET cannot have body」。现在显式 `body: undefined`。
+- **限流文案里出现 balance/credit 就被判额度耗尽**：强额度词含裸 `余额|balance|credits?\b`，`rate limit … check your balance` 会被当耗尽而放弃重试。现在强词只认耗尽语义（insufficient/exhausted/余额不足/credit limit…），裸词降级为弱信号。
+- **`Retry-After` 可能写成 `NaN`**：`retryAfterHeaders(NaN)` 产出非法头。现在非有限/非正数回退 3。
+- **设备码轮询的抖动计数不清零**：30 分钟里零散 6 次网络抖动就判登录失败。现在收到 `authorization_pending` 即归零。
+- **老配置条目不补模型**：`??=` 只在整个 provider 条目缺失时生效，历史留下的空 `models` 会让卡片显示 0 models。现在空表也回填。
+
+其他：`"model"` 字段归一改为全局替换；新增 `CODES.TIMEOUT`，本机请求超时与网络失败分开报。
+
+质量门：**47 个单测 + 28 项静态自查全绿**。
+
 ## 1.0.1
 
 本轮全面自检发现并修复 9 个缺陷（每条都有回归用例）：

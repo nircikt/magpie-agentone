@@ -130,6 +130,66 @@ check("usage 缓存有界", () => {
   return "maxEntries 淘汰"
 })
 
+check("额度接口 403 保持 kept", () => {
+  const source = read("src/usage.mjs")
+  const block = source.slice(source.indexOf("const job ="))
+  assert(!/status === 401 \|\| res\.status === 403/.test(block), "403 仍被标 expired，会打死账号")
+  assert(/status === 403[\s\S]{0,220}signIn: "kept"/.test(block), "403 分支缺 kept")
+  return "401 expired / 403 kept"
+})
+
+check("Polar amount 按 cents 折算", () => {
+  const source = read("src/usage.mjs")
+  assert(source.includes("amount / 100"), "订阅金额没除 100，付费套餐会放大 100 倍")
+  return "amount/100"
+})
+
+check("聊天请求有首字节超时", () => {
+  const source = read("src/relay.mjs")
+  assert(source.includes("connectTimeoutMs"), "缺连接/首字节超时，TCP 黑洞会永久挂住")
+  assert(source.includes("combineSignals"), "取消信号没有合并透传")
+  assert(source.includes("504"), "超时未映射 504")
+  return "connectTimeoutMs + AbortSignal.any + 504"
+})
+
+check("GET/HEAD 不带 body", () => {
+  const source = read("src/relay.mjs")
+  assert(source.includes('{ body: undefined }'), "GET 仍会转发 init.body，fetch 直接抛")
+  return "body: undefined"
+})
+
+check("非 200 的 SSE 也分类", () => {
+  const source = read("src/relay.mjs")
+  assert(source.includes("if (isSse && !payload)"), "非 200 事件流未折出错误体")
+  return "isSse && !payload → fold"
+})
+
+check("流中途错误不吞成 200", () => {
+  const source = read("src/sse.mjs")
+  assert(source.includes("if (error && !finish) return { error }"), "中途错误被折成 200 正文")
+  return "error && !finish"
+})
+
+check("额度词不误吃限流文案", () => {
+  const source = read("src/relay.mjs")
+  const line = source.split("\n").find((l) => l.startsWith("const CREDIT_STRONG_RE"))
+  assert(line && !/\|balance\b/.test(line) && !/credits\?\\b/.test(line), "强额度词含裸 balance/credit，限流会被误判耗尽")
+  return "强词只认耗尽语义"
+})
+
+check("authorize 秒回（设备码短超时）", () => {
+  const constants = read("src/constants.mjs")
+  assert(/DEVICE_CODE_TIMEOUT_MS = [1-8]_?000/.test(constants), "设备码超时过长，登录框会卡住")
+  assert(read("index.mjs").includes("timeout: DEVICE_CODE_TIMEOUT_MS"), "authorize 没用短超时")
+  return "DEVICE_CODE_TIMEOUT_MS ≤ 8s"
+})
+
+check("超时数值有兜底", () => {
+  assert(read("src/http.mjs").includes("finiteTimeout"), "NaN/空串超时会让请求 0ms 自杀")
+  assert(read("src/errors.mjs").includes("Number.isFinite(parsed)"), "retry-after 可能写成 NaN")
+  return "finiteTimeout + retry-after 兜底"
+})
+
 check("usage 缓存与 inflight 去重", () => {
   const source = read("src/usage.mjs")
   assert(source.includes("USAGE_CACHE_MS") && source.includes("USAGE_CACHE_FAIL_MS"), "缺 TTL 分档")

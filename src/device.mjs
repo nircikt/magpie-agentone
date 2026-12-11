@@ -79,6 +79,7 @@ export async function waitForDeviceToken({
         return payload.access_token.trim()
       }
       const code = deviceTokenError(payload)
+      if (code === "authorization_pending" || (res.status === 200 && !code)) transient = 0
       if (code === "slow_down") {
         wait += 5_000
       } else if (code === "access_denied") {

@@ -1,6 +1,6 @@
 import { MODEL_ID, SSE_IDLE_TIMEOUT_MS } from "./constants.mjs"
 
-const MODEL_FIELD_RE = /"model"\s*:\s*"[^"]*"/
+const MODEL_FIELD_RE = /"model"\s*:\s*"[^"]*"/g
 
 export function rewriteModelLine(line) {
   if (!line.includes('"model"')) return line
@@ -189,6 +189,8 @@ export function sseTextToCompletion(text, { model = MODEL_ID } = {}) {
   }
 
   if (!sawFrame) return null
+  // 中途错误绝不能折成 200 正文：没有正常收尾（finish_reason）就一律按错误上报。
+  if (error && !finish) return { error }
   if (error && !content && !reasoning && tools.size === 0) return { error }
 
   const message = { role: "assistant", content: content || null }

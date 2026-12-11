@@ -6,6 +6,7 @@ export const CODES = Object.freeze({
   DEVICE_DENIED: "device_code_denied",
   LOCAL_NOT_FOUND: "local_token_not_found",
   NETWORK: "network_error",
+  TIMEOUT: "timeout",
   UPSTREAM: "upstream_error",
   MODEL_NOT_FOUND: "model_not_found",
   PROVIDER_ERROR: "provider_error",
@@ -34,7 +35,9 @@ export function errorResponse(code, message, status = 400, extraHeaders = {}) {
 }
 
 export function retryAfterHeaders(seconds = 3) {
-  return { "retry-after": String(Math.max(1, Math.round(seconds))) }
+  const parsed = Number(seconds)
+  const safe = Number.isFinite(parsed) && parsed > 0 ? parsed : 3
+  return { "retry-after": String(Math.max(1, Math.round(safe))) }
 }
 
 /**

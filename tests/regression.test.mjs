@@ -1,11 +1,15 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { CODES, retryAfterOf, retryAfterSeconds } from "../src/errors.mjs"
+import { readFileSync } from "node:fs"
+import { CODES, retryAfterHeaders, retryAfterOf, retryAfterSeconds } from "../src/errors.mjs"
 import { classifyRejection, createRelay, normalizeResponse } from "../src/relay.mjs"
 import { isPayloadLine, sseTextToCompletion, sseStreamWithModelFixup } from "../src/sse.mjs"
 import { normalizeSecret, tokenOf } from "../src/token.mjs"
 import { renewalRecord } from "../src/session.mjs"
-import { usageFromCustomer } from "../src/usage.mjs"
+import { createUsageReader, usageFromCustomer } from "../src/usage.mjs"
+import { finiteTimeout } from "../src/http.mjs"
+import { DEVICE_CODE_TIMEOUT_MS } from "../src/constants.mjs"
+import { AgentOneProviderPlugin } from "../index.mjs"
 
 const TOKEN = "A".repeat(32)
 const bodyOf = (res) => res.json()
@@ -114,13 +118,15 @@ test("无凭据 chat 本地 401", async () => {
 test("relay 合并头与 signal", async () => {
   let seen
   const relay=createRelay({token:TOKEN,clientHeaders:{"user-agent":"probe/1"},fetchImpl:async(url,init)=>{seen=init;return new Response("{}",{status:200,headers:{"content-type":"application/json"}})}})
-  const signal=new AbortController().signal
-  await relay("https://www.agent-one.dev/api/openai-compat/v1/chat/completions",{method:"POST",headers:{"x-custom":"yes","content-length":"999"},body:JSON.stringify({model:"agent-one-auto",messages:[]}),signal})
+  const ctl=new AbortController()
+  await relay("https://www.agent-one.dev/api/openai-compat/v1/chat/completions",{method:"POST",headers:{"x-custom":"yes","content-length":"999"},body:JSON.stringify({model:"agent-one-auto",messages:[]}),signal:ctl.signal})
   assert.equal(seen.headers.get("authorization"),"Bearer "+TOKEN)
   assert.equal(seen.headers.get("user-agent"),"probe/1")
   assert.equal(seen.headers.get("x-custom"),"yes")
   assert.equal(seen.headers.get("content-length"),null)
-  assert.equal(seen.signal,signal)
+  assert.equal(seen.signal.aborted,false)
+  ctl.abort()
+  assert.equal(seen.signal.aborted,true)
 })
 
 test("cookie 只取 session_token", () => {
@@ -141,4 +147,102 @@ test("非 active 订阅不报旧额度", () => {
   const usage=usageFromCustomer(state)
   assert.ok(usage.error)
   assert.deepEqual(usage.windows,[])
+})
+
+const frame = (value) => "data: " + JSON.stringify(value) + "\n\n"
+const CHAT = "https://www.agent-one.dev/api/openai-compat/v1/chat/completions"
+const chatBody = JSON.stringify({model:"agent-one-auto",messages:[],stream:true})
+
+test("额度接口 403 保持 kept（不打死账号）", async () => {
+  const reader=createUsageReader({fetchImpl:async()=>new Response("{}",{status:403,headers:{"content-type":"application/json"}}),now:()=>0})
+  const usage=await reader(TOKEN)
+  assert.equal(usage.signIn,"kept")
+  const dead=createUsageReader({fetchImpl:async()=>new Response("{}",{status:401,headers:{"content-type":"application/json"}}),now:()=>0})
+  assert.equal((await dead(TOKEN)).signIn,"expired")
+})
+
+test("Polar amount 是 cents：1900 显示 19", () => {
+  const usage=usageFromCustomer({active_subscriptions:[{status:"active",amount:1900,currency:"usd",recurring_interval:"month"}],active_meters:[]})
+  assert.equal(usage.plan,"USD 19/mo")
+  const yearly=usageFromCustomer({active_subscriptions:[{status:"active",amount:10000,currency:"usd",recurring_interval:"year"}]})
+  assert.equal(yearly.plan,"USD 100/yr")
+})
+
+test("首字节超时 → 504（不是永久挂住）", async () => {
+  const relay=createRelay({token:TOKEN,connectTimeoutMs:30,fetchImpl:(url,init)=>new Promise((_,reject)=>{init.signal.addEventListener("abort",()=>reject(new Error("aborted")))})})
+  const res=await relay(CHAT,{method:"POST",body:chatBody})
+  assert.equal(res.status,504)
+  assert.equal((await bodyOf(res)).error.code,CODES.TIMEOUT)
+  assert.ok(res.headers.get("retry-after"))
+})
+
+test("首字节计时器不会掐断已开始的长流", async () => {
+  const body=new ReadableStream({start(c){c.enqueue(new TextEncoder().encode(frame({id:"x",choices:[{index:0,delta:{content:"hi"}}]})));setTimeout(()=>{c.enqueue(new TextEncoder().encode("data: [DONE]\n\n"));c.close()},80)}})
+  const relay=createRelay({token:TOKEN,connectTimeoutMs:20,fetchImpl:async()=>new Response(body,{status:200,headers:{"content-type":"text/event-stream"}})})
+  const res=await relay(CHAT,{method:"POST",body:chatBody})
+  assert.equal(res.status,200)
+  const text=await res.text()
+  assert.match(text,/hi/)
+  assert.match(text,/\[DONE\]/)
+  assert.doesNotMatch(text,/stream_idle/)
+})
+
+test("GET 不会把 init.body 转发出去", async () => {
+  let seen
+  const relay=createRelay({token:TOKEN,fetchImpl:async(url,init)=>{seen=init;return new Response("{}",{status:200,headers:{"content-type":"application/json"}})}})
+  await relay("https://www.agent-one.dev/api/openai-compat/v1/models",{method:"GET",body:"oops"})
+  assert.equal(seen.body,undefined)
+})
+
+test("非 200 的 SSE 错误也按额度分类", async () => {
+  const text=frame({error:{message:"credits exhausted",type:"insufficient_credit"}})
+  const res=await normalizeResponse(new Response(text,{status:429,headers:{"content-type":"text/event-stream"}}),{stream:true})
+  assert.equal(res.status,429)
+  const b=await bodyOf(res)
+  assert.equal(b.error.code,CODES.CREDITS_EXHAUSTED)
+  assert.match(b.error.message,/余额不足/)
+})
+
+test("流中途错误不折成 200 正文", () => {
+  const text=frame({id:"x",choices:[{index:0,delta:{content:"半句"}}]})+frame({error:{message:"upstream exploded"}})
+  const folded=sseTextToCompletion(text)
+  assert.ok(folded.error)
+  assert.equal(folded.choices,undefined)
+})
+
+test("正常收尾后才允许保留正文", () => {
+  const text=frame({id:"x",choices:[{index:0,delta:{content:"完整"},finish_reason:"stop"}]})
+  const folded=sseTextToCompletion(text)
+  assert.equal(folded.choices[0].message.content,"完整")
+})
+
+test("限流文案里出现 balance 不被当额度耗尽", () => {
+  assert.equal(classifyRejection(429,"rate limit exceeded, check your balance",{error:{message:"rate limit exceeded, check your balance"}}).kind,"rate")
+  assert.equal(classifyRejection(429,"insufficient balance",{error:{message:"insufficient balance"}}).kind,"credit")
+})
+
+test("retryAfterHeaders 拒绝 NaN", () => {
+  assert.equal(retryAfterHeaders(NaN)["retry-after"],"3")
+  assert.equal(retryAfterHeaders(0)["retry-after"],"3")
+  assert.equal(retryAfterHeaders(7)["retry-after"],"7")
+})
+
+test("http 超时空串/NaN 不会变成 0ms", () => {
+  assert.equal(finiteTimeout("",8000),8000)
+  assert.equal(finiteTimeout(NaN,8000),8000)
+  assert.equal(finiteTimeout(0,8000),8000)
+  assert.equal(finiteTimeout(12000,8000),12000)
+})
+
+test("authorize 的设备码请求用短超时", () => {
+  assert.ok(DEVICE_CODE_TIMEOUT_MS<=8000)
+  const source=readFileSync(new URL("../index.mjs",import.meta.url),"utf8")
+  assert.match(source,/requestDeviceCode\(\{ fetchImpl, timeout: DEVICE_CODE_TIMEOUT_MS \}\)/)
+})
+
+test("config 给老条目补模型", async () => {
+  const plugin=await AgentOneProviderPlugin({},{fetch:async()=>new Response("{}")})
+  const cfg={provider:{agentone:{name:"AgentOne",models:{}}}}
+  await plugin.config(cfg)
+  assert.deepEqual(Object.keys(cfg.provider.agentone.models),["agent-one-auto"])
 })

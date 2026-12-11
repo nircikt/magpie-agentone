@@ -1,14 +1,17 @@
 import { CODES, errorResponse, errorText, retryAfterHeaders, retryAfterOf, upstreamMessage } from "./errors.mjs"
-import { MODEL_ID, SSE_IDLE_TIMEOUT_MS } from "./constants.mjs"
+import { CONNECT_TIMEOUT_MS, MODEL_ID, SSE_IDLE_TIMEOUT_MS } from "./constants.mjs"
 import { stripProviderPrefix } from "./model.mjs"
 import { contentToSse, sseStreamWithModelFixup, sseTextToCompletion } from "./sse.mjs"
 
 const CHAT_RE = /\/chat\/completions\/?$/
 const MODEL_UNAVAILABLE_RE = /model unavailable|model not found|unknown model|unsupported model/i
 const RATE_RE = /rate\s*limit|too many|limit exceeded|请求过多|频率|限流|per\s*(minute|hour|day)|rpm|tpm|retry after/i
-/** 强额度词：命中即判额度耗尽，优先于限流（"credit limit exceeded" 不能被当成临时限流）。 */
-const CREDIT_STRONG_RE = /余额不足|余额|欠费|充值|insufficient|exhausted|payment required|credits?\b|balance/i
-const CREDIT_WEAK_RE = /积分|quota/i
+/**
+ * 强额度词：必须是「耗尽/不足」语义，不能只因为句子里出现 credit/balance 就判耗尽，
+ * 否则「rate limit … check your balance」会被当成额度耗尽而放弃重试。
+ */
+const CREDIT_STRONG_RE = /余额不足|欠费|请充值|insufficient|exhausted|depleted|payment required|credits?\s*(limit|quota)|no\s+credits|out of credits|run out of/i
+const CREDIT_WEAK_RE = /积分|quota|余额|balance|credits?\b/i
 const PROVIDER_RE = /provider|internal|upstream|unavailable|didn't go through|try again/i
 
 const HOP_HEADERS = ["content-length", "content-encoding", "transfer-encoding", "connection", "keep-alive"]
@@ -134,6 +137,7 @@ export function createRelay({
   clientHeaders = {},
   modelFixup = true,
   idleTimeoutMs = SSE_IDLE_TIMEOUT_MS,
+  connectTimeoutMs = CONNECT_TIMEOUT_MS,
 } = {}) {
   const relay = async (input, init = {}) => {
     const url = urlOf(input)
@@ -170,6 +174,14 @@ export function createRelay({
     for (const [key, value] of Object.entries(clientHeaders ?? {})) headers.set(key, value)
 
     const signal = init.signal ?? request?.signal
+    // 首字节看门狗：上游 TCP 黑洞时 fetch 会永久挂住，而 SSE 看门狗要等响应头才启动。
+    const controller = new AbortController()
+    let timedOut = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      controller.abort(new Error("connect timeout"))
+    }, connectTimeoutMs)
+    const combined = combineSignals(signal, controller.signal)
 
     let res
     try {
@@ -177,12 +189,24 @@ export function createRelay({
         ...init,
         method,
         headers,
-        ...(signal ? { signal } : {}),
-        ...(method === "GET" || method === "HEAD" ? {} : { body }),
+        signal: combined,
+        // GET/HEAD 带 body 会被 fetch 直接拒绝，init 里的残留必须显式清掉。
+        ...(method === "GET" || method === "HEAD" ? { body: undefined } : { body }),
       })
     } catch (error) {
       if (signal?.aborted) throw error
+      if (timedOut) {
+        return errorResponse(
+          CODES.TIMEOUT,
+          `AgentOne ${Math.round(connectTimeoutMs / 1000)} 秒没有回应（连接/首字节超时）`,
+          504,
+          retryAfterHeaders(3)
+        )
+      }
       return errorResponse(CODES.NETWORK, `连接 AgentOne 失败：${errorText(error)}`, 502, retryAfterHeaders(2))
+    } finally {
+      // 只清首字节计时器：响应头已到，长流由 SSE 看门狗接管，取消仍沿 combined 传导。
+      clearTimeout(timer)
     }
 
     return normalizeResponse(res, { stream, modelFixup, idleTimeoutMs })
@@ -191,11 +215,21 @@ export function createRelay({
   return relay
 }
 
+function combineSignals(caller, inner) {
+  if (!caller) return inner
+  if (typeof AbortSignal !== "undefined" && typeof AbortSignal.any === "function") {
+    return AbortSignal.any([caller, inner])
+  }
+  return caller
+}
+
 export async function normalizeResponse(res, { stream = false, modelFixup = true, idleTimeoutMs = SSE_IDLE_TIMEOUT_MS } = {}) {
   const contentType = String(res.headers?.get?.("content-type") ?? "")
   const status = res.status
 
-  if (contentType.toLowerCase().includes("text/event-stream")) {
+  const isSse = contentType.toLowerCase().includes("text/event-stream")
+
+  if (isSse && (status === 200 || status === 201)) {
     if (!res.body) return errorResponse(CODES.UPSTREAM, "上游返回了空的流", 502, retryAfterHeaders(2))
     if (stream) {
       if (!modelFixup) return res
@@ -212,11 +246,12 @@ export async function normalizeResponse(res, { stream = false, modelFixup = true
       text = ""
     }
     const folded = sseTextToCompletion(text)
-    if (folded) return jsonResponse(rewriteModelInPayload(folded, modelFixup), status === 200 ? 200 : status)
-    const payload = parseJson(text)
+    if (folded && !folded.error) return jsonResponse(rewriteModelInPayload(folded, modelFixup), 200)
+    const payload = folded?.error ? folded : parseJson(text)
     if (payload?.error) {
-      const kind = classifyRejection(status, text, payload)
-      return rejectionResponse(kind.kind, status, kind.said, { retryAfter: retryAfterOf(res.headers) })
+      const said = upstreamMessage(payload, text)
+      const kind = classifyRejection(502, said, payload)
+      return rejectionResponse(kind.kind, 502, kind.said)
     }
     return errorResponse(CODES.UPSTREAM, "上游返回了无法解析的事件流", 502, retryAfterHeaders(2))
   }
@@ -229,7 +264,12 @@ export async function normalizeResponse(res, { stream = false, modelFixup = true
   } catch {
     text = ""
   }
-  const payload = parseJson(text)
+  let payload = parseJson(text)
+  // 非 200 的事件流：错误也装在 SSE 帧里，不折出来就会按上游原文分类（额度耗尽被当限流无限重试）。
+  if (isSse && !payload) {
+    const folded = sseTextToCompletion(text)
+    if (folded?.error) payload = folded
+  }
 
   if (status === 200 || status === 201) {
     if (payload?.error) {
