@@ -2,11 +2,13 @@ import { CUSTOMER_STATE_PATH, ORIGIN, USAGE_CACHE_FAIL_MS, USAGE_CACHE_MS, USAGE
 import { request } from "./http.mjs"
 import { errorText } from "./errors.mjs"
 
+const NUM_RE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i
+
 export function num(value) {
   if (typeof value === "number") return Number.isFinite(value) ? value : null
   if (typeof value !== "string") return null
   const text = value.trim()
-  if (!text) return null
+  if (!text || !NUM_RE.test(text)) return null
   const parsed = Number(text)
   return Number.isFinite(parsed) ? parsed : null
 }
@@ -35,7 +37,11 @@ const INTERVAL_LABEL = Object.freeze({ day: "day", week: "wk", month: "mo", year
 
 export function usageFromCustomer(state) {
   const customer = state && typeof state === "object" && !Array.isArray(state) ? state : {}
-  const sub = Array.isArray(customer.active_subscriptions) ? customer.active_subscriptions.find((item) => item && typeof item === "object") ?? null : null
+  const subs = (Array.isArray(customer.active_subscriptions) ? customer.active_subscriptions : []).filter(
+    (item) => item && typeof item === "object" && !Array.isArray(item)
+  )
+  // 数组里可能同时有「已取消的旧订阅」和「生效中的新订阅」：取第一个对象会让旧订阅盖掉现套餐。
+  const sub = subs.find((item) => String(item.status ?? "active").toLowerCase() === "active") ?? subs[0] ?? null
   const active = !sub || String(sub.status ?? "active").toLowerCase() === "active"
   // 非 active 订阅的 meter 不再算“现额度”，否则过期套餐会盖住当前余额。
   const meters = (Array.isArray(customer.active_meters) ? customer.active_meters : []).filter(

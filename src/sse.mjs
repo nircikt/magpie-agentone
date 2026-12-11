@@ -66,6 +66,8 @@ export function sseStreamWithModelFixup(upstream, { model = MODEL_ID, idleTimeou
           if (chunk.done) {
             closed = true
             if (idleTimer) clearTimeout(idleTimer)
+            // 冲刷解码器里残留的多字节尾巴，否则最后一个字符可能被吞掉。
+            pending += decoder.decode()
             if (pending) {
               controller.enqueue(encoder.encode(rewriteModelLine(pending)))
               pending = ""

@@ -90,7 +90,7 @@ export async function importLocalToken({
       if (miss) return { token: "", source: "", key: "", service: "", notes: [...notes, ...miss] }
     }
     const before = notes.length
-    const hit = await fromWindowsCredential(exec, notes, timeout)
+    const hit = await fromWindowsCredential(exec, notes, env)
     if (hit) {
       storeWindowsCache(now, hit)
       return hit
@@ -222,10 +222,11 @@ export function parseWindowsOutput(stdout) {
   return rows
 }
 
-async function fromWindowsCredential(exec, notes, timeout) {
+async function fromWindowsCredential(exec, notes, baseEnv) {
   const script = Buffer.from(PS_SCRIPT, "utf16le").toString("base64")
   const args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", script]
-  const env = { ...process.env, MAGPIE_AGENTONE_TARGETS: targetsOf().join(";") }
+  // 用注入的 env 作底：宿主/测试给的环境不能被 process.env 悄悄顶掉。
+  const env = { ...(baseEnv ?? process.env), MAGPIE_AGENTONE_TARGETS: targetsOf().join(";") }
 
   let res = null
   let shell = "powershell"

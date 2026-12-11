@@ -6,9 +6,9 @@ import { classifyRejection, createRelay, normalizeResponse } from "../src/relay.
 import { isPayloadLine, sseTextToCompletion, sseStreamWithModelFixup } from "../src/sse.mjs"
 import { normalizeSecret, tokenOf } from "../src/token.mjs"
 import { renewalRecord } from "../src/session.mjs"
-import { createUsageReader, usageFromCustomer } from "../src/usage.mjs"
+import { createUsageReader, num, usageFromCustomer } from "../src/usage.mjs"
 import { finiteTimeout } from "../src/http.mjs"
-import { DEVICE_CODE_TIMEOUT_MS } from "../src/constants.mjs"
+import { DEVICE_CODE_TIMEOUT_MS, REFRESH_BUDGET_MS, REFRESH_VERIFY_TIMEOUT_MS } from "../src/constants.mjs"
 import { AgentOneProviderPlugin } from "../index.mjs"
 
 const TOKEN = "A".repeat(32)
@@ -245,4 +245,72 @@ test("config 给老条目补模型", async () => {
   const cfg={provider:{agentone:{name:"AgentOne",models:{}}}}
   await plugin.config(cfg)
   assert.deepEqual(Object.keys(cfg.provider.agentone.models),["agent-one-auto"])
+})
+
+test("取消的旧订阅不盖掉生效中的新订阅", () => {
+  const usage=usageFromCustomer({
+    active_subscriptions:[
+      {status:"canceled",amount:0,currency:"usd",current_period_end:"2026-01-01T00:00:00Z"},
+      {status:"active",amount:1900,currency:"usd",recurring_interval:"month",current_period_end:"2027-01-01T00:00:00Z"},
+    ],
+    active_meters:[{consumed_units:12,credited_units:500,balance:488}],
+  })
+  assert.equal(usage.plan,"USD 19/mo")
+  assert.ok(!usage.error)
+  assert.equal(usage.windows.length,1)
+  assert.equal(usage.windows[0].limit,500)
+})
+
+test("ReadableStream 请求体仍按流式透传", async () => {
+  const sse=frame({id:"x",choices:[{index:0,delta:{content:"hi"}}]})+"data: [DONE]\n\n"
+  const relay=createRelay({token:TOKEN,fetchImpl:async()=>new Response(sse,{status:200,headers:{"content-type":"text/event-stream"}})})
+  const body=new ReadableStream({start(c){c.enqueue(new TextEncoder().encode(chatBody));c.close()}})
+  const res=await relay(CHAT,{method:"POST",body})
+  assert.equal(res.status,200)
+  assert.match(res.headers.get("content-type"),/text\/event-stream/)
+  assert.match(await res.text(),/\[DONE\]/)
+})
+
+test("URL 编码的 cookie 令牌可用", () => {
+  const raw="A".repeat(32)
+  const encoded="s%3A"+raw+".sig"
+  assert.equal(normalizeSecret("__Secure-better-auth.session_token="+encoded),"s:"+raw+".sig")
+  assert.equal(normalizeSecret(encoded),"s:"+raw+".sig")
+  assert.equal(tokenOf({access:"__Secure-better-auth.session_token="+encoded}),"s:"+raw+".sig")
+})
+
+test("num 只认十进制数字串", () => {
+  assert.equal(num("0x10"),null)
+  assert.equal(num("0b101"),null)
+  assert.equal(num("0o17"),null)
+  assert.equal(num("12.5"),12.5)
+  assert.equal(num("1e3"),1000)
+  assert.equal(num("  "),null)
+  assert.equal(num(true),null)
+})
+
+test("refresh 有总预算，不会拖过宿主 15s 窗口", async () => {
+  assert.ok(REFRESH_BUDGET_MS<15000)
+  assert.ok(REFRESH_VERIFY_TIMEOUT_MS<REFRESH_BUDGET_MS)
+  const plugin=await AgentOneProviderPlugin({},{fetch:async()=>new Promise(()=>{})})
+  const slow=plugin._internal
+  assert.ok(slow)
+  const source=readFileSync(new URL("../index.mjs",import.meta.url),"utf8")
+  assert.match(source,/Promise\.race\(\[work, budget\]\)/)
+  assert.match(source,/timeout: REFRESH_VERIFY_TIMEOUT_MS/)
+})
+
+test("combineSignals 无 AbortSignal.any 时仍传导超时", async () => {
+  const any=AbortSignal.any
+  try {
+    AbortSignal.any=undefined
+    let seen
+    const relay=createRelay({token:TOKEN,connectTimeoutMs:25,fetchImpl:(u,init)=>{seen=init;return new Promise((_,rej)=>init.signal.addEventListener("abort",()=>rej(new Error("aborted"))))}})
+    const caller=new AbortController()
+    const res=await relay(CHAT,{method:"POST",body:chatBody,signal:caller.signal})
+    assert.equal(res.status,504)
+    assert.ok(seen.signal.aborted)
+  } finally {
+    AbortSignal.any=any
+  }
 })

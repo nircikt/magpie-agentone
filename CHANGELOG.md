@@ -1,5 +1,21 @@
 # CHANGELOG
 
+## 1.0.3
+
+第三轮全面自检（重点转向前三轮没深挖的 `local.mjs` / `token.mjs` / 请求体与 refresh 时序），再修 7 项，每条都先复现再修：
+
+- **已取消的旧订阅盖掉生效中的新订阅**：`active_subscriptions.find(第一个对象)` 取到 canceled 的旧记录，于是有付费套餐也报「订阅已失效」并清空额度窗口。现在优先取 `status:"active"` 的那条。复现→修复：`{plan:"Free", error:"订阅已失效", windows:[]}` → `{plan:"USD 19/mo", windows:[12/500]}`。
+- **`ReadableStream` 请求体被当「没有 body」**：`readBodyText` 只认字符串/TypedArray，流式请求体读不出来 → `stream:false` → 上游 SSE 被折成一坨 JSON 返回给流式调用方。现在 `chatBodyText()` 覆盖 ReadableStream/Blob。复现→修复：`content-type: application/json` → `text/event-stream`。
+- **URL 编码的 cookie 令牌被拒**：从浏览器复制的 `__Secure-better-auth.session_token=s%3A…` 含 `%`，形状检查直接判 BAD_TOKEN，登录失败。现在 cookie 值先 `decodeURIComponent`。复现→修复：`encoded_ok:false` → `true`。
+- **`num()` 把非十进制串当数字**：`num("0x10")=16`、`"0b101"=5`、`"0o17"=15`，上游异常字段会被编造成额度。现在只认十进制（含小数与科学计数）。
+- **refresh 可能拖过宿主 15 秒等待窗口**：本机读取（最长 `RUN_TIMEOUT_MS`）+ 20 秒校验串行相加。现在校验降到 10 秒，整个 refresh 加 12 秒总预算 `Promise.race`，超时保持原凭据。
+- **无 `AbortSignal.any` 时首字节超时被丢掉**：兜底分支直接 `return caller`，等于没有超时。现在手工 composite 控制器，两个信号都传导。
+- **Windows 凭据分支忽略注入的 `env`**：硬用 `process.env`，宿主/测试给的环境被顶掉（其他平台分支都用注入值）。现在 `baseEnv ?? process.env`。
+
+其他：SSE 结束时补 `decoder.decode()` 冲刷，避免最后一个多字节字符被吞。
+
+质量门：**53 个单测 + 35 项静态自查全绿**。
+
 ## 1.0.2
 
 第二轮全面自检（逐文件重读 + 契约逐条核对）又发现 12 个缺陷，全部修复并补回归：

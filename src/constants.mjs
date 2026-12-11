@@ -30,6 +30,10 @@ export const DEVICE_TTL_MS = 1_800_000
 export const DEVICE_INTERVAL_S = 5
 
 export const REFRESH_LEAD_MS = 6 * 60 * 60 * 1000
+/** 宿主等待 refresh 的上限是 15s：续期里的校验必须明显短于它。 */
+export const REFRESH_VERIFY_TIMEOUT_MS = 10_000
+/** 整个 refresh（本机读取 + 校验）的硬预算，超了就保持原凭据。 */
+export const REFRESH_BUDGET_MS = 12_000
 export const USAGE_CACHE_MS = 60_000
 export const USAGE_CACHE_FAIL_MS = 5_000
 export const SSE_IDLE_TIMEOUT_MS = 30_000

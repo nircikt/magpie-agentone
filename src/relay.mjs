@@ -25,6 +25,20 @@ export function readBodyText(body) {
   return ""
 }
 
+/** 请求体可能是 ReadableStream / Blob：同步读不出来时不能当「没有 body」，否则流式请求会被当非流式。 */
+export async function chatBodyText(body) {
+  const sync = readBodyText(body)
+  if (sync) return sync
+  if (body && typeof body === "object" && (typeof body.getReader === "function" || typeof body.arrayBuffer === "function")) {
+    try {
+      return await new Response(body).text()
+    } catch {
+      return ""
+    }
+  }
+  return ""
+}
+
 function urlOf(input) {
   if (typeof input === "string") return input
   if (input instanceof URL) return input.toString()
@@ -156,7 +170,7 @@ export function createRelay({
 
     let stream = false
     if (isChat && body != null) {
-      const raw = readBodyText(body)
+      const raw = await chatBodyText(body)
       if (raw) {
         const prepared = prepareChatBody(raw)
         if (!prepared.ok) return errorResponse(CODES.MODEL_NOT_FOUND, prepared.message, 404)
@@ -220,7 +234,18 @@ function combineSignals(caller, inner) {
   if (typeof AbortSignal !== "undefined" && typeof AbortSignal.any === "function") {
     return AbortSignal.any([caller, inner])
   }
-  return caller
+  // 没有 AbortSignal.any 时也要让首字节超时生效，不能直接丢掉 inner。
+  const merged = new AbortController()
+  const forward = (source) => {
+    if (source.aborted) {
+      merged.abort(source.reason)
+      return
+    }
+    source.addEventListener?.("abort", () => merged.abort(source.reason), { once: true })
+  }
+  forward(caller)
+  forward(inner)
+  return merged.signal
 }
 
 export async function normalizeResponse(res, { stream = false, modelFixup = true, idleTimeoutMs = SSE_IDLE_TIMEOUT_MS } = {}) {

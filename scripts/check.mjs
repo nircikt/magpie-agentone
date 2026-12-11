@@ -190,6 +190,54 @@ check("超时数值有兜底", () => {
   return "finiteTimeout + retry-after 兜底"
 })
 
+check("订阅优先取 active", () => {
+  const source = read("src/usage.mjs")
+  assert(source.includes('subs.find((item) => String(item.status ?? "active").toLowerCase() === "active")'), "第一个订阅对象会盖掉生效中的套餐")
+  return "find active ?? subs[0]"
+})
+
+check("流式请求体能被读出来", () => {
+  const source = read("src/relay.mjs")
+  assert(source.includes("export async function chatBodyText"), "缺 ReadableStream 请求体读取")
+  assert(source.includes("const raw = await chatBodyText(body)"), "relay 仍用同步读取")
+  return "chatBodyText 覆盖 stream/blob"
+})
+
+check("cookie 令牌先解码", () => {
+  const source = read("src/token.mjs")
+  assert(source.includes("decodeCookieValue"), "URL 编码 cookie 会被形状检查拒掉")
+  return "decodeURIComponent"
+})
+
+check("num 只认十进制", () => {
+  const source = read("src/usage.mjs")
+  assert(source.includes("NUM_RE"), "num 会把 0x10 当 16 编造额度")
+  return "NUM_RE 十进制白名单"
+})
+
+check("refresh 有总预算", () => {
+  const constants = read("src/constants.mjs")
+  const budget = Number(/REFRESH_BUDGET_MS = ([\d_]+)/.exec(constants)?.[1]?.replace(/_/g, ""))
+  assert(budget > 0 && budget < 15_000, "refresh 预算必须短于宿主 15s 等待")
+  const source = read("index.mjs")
+  assert(source.includes("Promise.race([work, budget])"), "refresh 没有总预算 race")
+  assert(source.includes("timeout: REFRESH_VERIFY_TIMEOUT_MS"), "续期校验仍用 20s 通用超时")
+  return `${budget}ms 预算 + 10s 校验`
+})
+
+check("信号合并不丢超时", () => {
+  const source = read("src/relay.mjs")
+  assert(source.includes("const merged = new AbortController()"), "无 AbortSignal.any 时会丢掉首字节超时")
+  return "手工 composite 兜底"
+})
+
+check("Windows 凭据用注入 env", () => {
+  const source = read("src/local.mjs")
+  assert(source.includes("fromWindowsCredential(exec, notes, env)"), "Windows 分支忽略注入 env")
+  assert(!source.includes("{ ...process.env, MAGPIE_AGENTONE_TARGETS"), "仍硬用 process.env")
+  return "baseEnv ?? process.env"
+})
+
 check("usage 缓存与 inflight 去重", () => {
   const source = read("src/usage.mjs")
   assert(source.includes("USAGE_CACHE_MS") && source.includes("USAGE_CACHE_FAIL_MS"), "缺 TTL 分档")

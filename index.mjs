@@ -10,6 +10,8 @@ import {
   PROVIDER,
   PROVIDER_NAME,
   REFRESH_LEAD_MS,
+  REFRESH_VERIFY_TIMEOUT_MS,
+  REFRESH_BUDGET_MS,
   SDK,
   USAGE_CACHE_FAIL_MS,
   USAGE_CACHE_MS,
@@ -162,20 +164,29 @@ export const AgentOneProviderPlugin = async (_context = {}, options = {}) => {
         if (refreshLocks.has(key)) return refreshLocks.get(key)
 
         const job = (async () => {
+          let budgetTimer
           try {
-            const found = await importLocalToken(localDeps)
-            if (!found.token || found.token === current) return undefined
-            const session = await verifySession(found.token, { fetchImpl })
-            if (!session.ok) return undefined
-            const who = renewalRecord(found.token, session.session, session.user)
-            const storedUid = typeof auth?.uid === "string" ? auth.uid.trim() : ""
-            const storedAccount = typeof auth?.accountId === "string" ? auth.accountId.trim() : ""
-            if (storedUid && who.uid && storedUid !== who.uid) return undefined
-            if (!storedUid && storedAccount && who.accountId && storedAccount !== who.accountId) return undefined
-            return who
+            const work = (async () => {
+              const found = await importLocalToken(localDeps)
+              if (!found.token || found.token === current) return undefined
+              const session = await verifySession(found.token, { fetchImpl, timeout: REFRESH_VERIFY_TIMEOUT_MS })
+              if (!session.ok) return undefined
+              const who = renewalRecord(found.token, session.session, session.user)
+              const storedUid = typeof auth?.uid === "string" ? auth.uid.trim() : ""
+              const storedAccount = typeof auth?.accountId === "string" ? auth.accountId.trim() : ""
+              if (storedUid && who.uid && storedUid !== who.uid) return undefined
+              if (!storedUid && storedAccount && who.accountId && storedAccount !== who.accountId) return undefined
+              return who
+            })()
+            // 宿主只等 15s：本机读取 + 网络校验必须有总预算，超时保持原凭据。
+            const budget = new Promise((resolve) => {
+              budgetTimer = setTimeout(() => resolve(undefined), REFRESH_BUDGET_MS)
+            })
+            return await Promise.race([work, budget])
           } catch {
             return undefined
           } finally {
+            clearTimeout(budgetTimer)
             refreshLocks.delete(key)
           }
         })()

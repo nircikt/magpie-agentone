@@ -11,6 +11,18 @@ function looksLikeTokenValue(value) {
   return TOKEN_RE.test(value)
 }
 
+/** 浏览器里复制出来的 cookie 值常是 URL 编码的（`s%3A…`），不解码就会被形状检查拒掉。 */
+function decodeCookieValue(value) {
+  const text = String(value ?? "").trim()
+  if (!text.includes("%")) return text
+  try {
+    const decoded = decodeURIComponent(text).trim()
+    return decoded || text
+  } catch {
+    return text
+  }
+}
+
 export function looksLikeToken(value) {
   return looksLikeTokenValue(typeof value === "string" ? value.trim() : "")
 }
@@ -51,13 +63,16 @@ export function normalizeSecret(raw) {
 
   let cookieToken = ""
   const preferred = PREFERRED_COOKIE_RE.exec(value)
-  if (preferred && looksLikeTokenValue(preferred[1].trim())) cookieToken = preferred[1].trim()
+  if (preferred) {
+    const candidate = decodeCookieValue(preferred[1])
+    if (looksLikeTokenValue(candidate)) cookieToken = candidate
+  }
   if (!cookieToken) {
     for (const match of value.matchAll(COOKIE_PAIR_RE)) {
       const name = match[1].toLowerCase()
       // 只认会话/令牌类 cookie：其余字段再长也不是 token。
       if (!/(?:^|[._-])(?:session|access|auth|sid|sessionid|token)(?:[._-]?(?:token|id|sid))?$/.test(name) && !/token$/.test(name)) continue
-      const candidate = match[2].trim()
+      const candidate = decodeCookieValue(match[2])
       if (looksLikeTokenValue(candidate)) {
         cookieToken = candidate
         break
@@ -65,6 +80,7 @@ export function normalizeSecret(raw) {
     }
   }
   if (cookieToken) value = cookieToken
+  else value = decodeCookieValue(value)
 
   return value
 }

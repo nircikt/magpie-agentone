@@ -3,7 +3,7 @@ import { request } from "./http.mjs"
 import { CODES } from "./errors.mjs"
 import { looksLikeToken } from "./token.mjs"
 
-export async function verifySession(token, { fetchImpl = globalThis.fetch, origin = ORIGIN, signal } = {}) {
+export async function verifySession(token, { fetchImpl = globalThis.fetch, origin = ORIGIN, signal, timeout = REQUEST_TIMEOUT_MS } = {}) {
   if (!looksLikeToken(token)) {
     return { ok: false, status: 0, reason: CODES.BAD_TOKEN, session: null, user: null }
   }
@@ -11,7 +11,7 @@ export async function verifySession(token, { fetchImpl = globalThis.fetch, origi
     token,
     fetchImpl,
     signal,
-    timeout: REQUEST_TIMEOUT_MS,
+    timeout,
   })
 
   const user = res.json && typeof res.json === "object" ? (res.json.user ?? null) : null
