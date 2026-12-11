@@ -11,7 +11,7 @@ const RATE_RE = /rate\s*limit|too many|limit exceeded|请求过多|频率|限流
  * 强额度词：必须是「耗尽/不足」语义，不能只因为句子里出现 credit/balance 就判耗尽，
  * 否则「rate limit … check your balance」会被当成额度耗尽而放弃重试。
  */
-const CREDIT_STRONG_RE = /余额不足|欠费|请充值|insufficient|exhausted|depleted|payment required|credits?\s*(limit|quota)|no\s+credits|out of credits|run out of/i
+const CREDIT_STRONG_RE = /余额不足|欠费|请充值|insufficient|exhausted|depleted|payment required|credits?\s*(limit|quota)|no\s+credits\s+(?:left|remaining|available)|out of credits|run out of/i
 const CREDIT_WEAK_RE = /积分|quota|余额|balance|credits?\b/i
 const PROVIDER_RE = /provider|internal|upstream|unavailable|didn't go through|try again/i
 
@@ -54,14 +54,56 @@ function requestOf(input) {
 
 function mergeHeaders(...sources) {
   const out = new Headers()
+  const put = (key, value) => {
+    // 入站 header 的非法值（换行/控制字符）会让 new Headers 抛 TypeError，
+    // 直接把整个请求炸掉：逐条设，坏的那条丢掉即可。
+    try {
+      out.set(key, value)
+    } catch {}
+  }
   for (const source of sources) {
     if (!source) continue
-    for (const [key, value] of new Headers(source).entries()) {
-      if (HOP_HEADERS.includes(key.toLowerCase())) continue
-      out.set(key, value)
+    let entries
+    try {
+      entries = [...new Headers(source).entries()]
+    } catch {
+      entries = typeof source?.[Symbol.iterator] === "function" ? [...source] : Object.entries(source ?? {})
+    }
+    for (const [key, value] of entries) {
+      if (HOP_HEADERS.includes(String(key).toLowerCase())) continue
+      put(key, value)
     }
   }
   return out
+}
+
+/**
+ * 响应头到了不等于正文会来：非流式读体必须有截止时间，
+ * 否则上游「200 后一个字节都不吐」会让请求永久挂住（首字节看门狗此时已停）。
+ */
+async function readTextBounded(res, ms) {
+  const read = res.text().then(
+    (text) => ({ text, failed: false }),
+    () => ({ text: "", failed: true })
+  )
+  if (!(ms > 0)) return read
+  let timer
+  try {
+    return await Promise.race([
+      read,
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve({ text: "", failed: true, stalled: true }), ms)
+      }),
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+function releaseBody(res) {
+  try {
+    res.body?.cancel?.().catch(() => {})
+  } catch {}
 }
 
 function htmlLike(contentType) {
@@ -85,8 +127,10 @@ export function classifyRejection(status, text, payload) {
   const haystack = `${type} ${said}`
   if (CREDIT_STRONG_RE.test(haystack)) return { kind: "credit", said }
   if (RATE_RE.test(haystack)) return { kind: "rate", said }
-  if (CREDIT_WEAK_RE.test(haystack)) return { kind: "credit", said }
+  // 明确的上游/内部故障优先于弱额度词：否则「provider_error … no credits were charged」
+  // 会被判成额度耗尽，宿主一小时不重试还让用户去充值。
   if (PROVIDER_RE.test(haystack)) return { kind: "provider", said }
+  if (CREDIT_WEAK_RE.test(haystack)) return { kind: "credit", said }
   if (status === 402) return { kind: "credit", said }
   return { kind: "rate", said }
 }
@@ -261,21 +305,20 @@ export async function normalizeResponse(res, { stream = false, modelFixup = true
   if (isSse && (status === 200 || status === 201)) {
     if (!res.body) return errorResponse(CODES.UPSTREAM, "上游返回了空的流", 502, retryAfterHeaders(2))
     if (stream) {
-      if (!modelFixup) return res
-      return new Response(sseStreamWithModelFixup(res.body, { idleTimeoutMs }), {
+      // modelFixup=false 也要套看门狗：否则「200 + 只有 keepalive」会永久挂住。
+      return new Response(sseStreamWithModelFixup(res.body, { idleTimeoutMs, rewrite: modelFixup }), {
         status,
         headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache" },
       })
     }
     // 调用方要的是非流式：把 SSE 聚合成一个 chat.completion，别让 SDK 去解析事件流。
-    let text = ""
-    let readFailed = false
-    try {
-      text = await res.text()
-    } catch {
-      readFailed = true
+    const read = await readTextBounded(res, idleTimeoutMs)
+    if (read.stalled) {
+      releaseBody(res)
+      return errorResponse(CODES.TIMEOUT, `上游 ${Math.round(idleTimeoutMs / 1000)} 秒没有吐完事件流正文`, 504, retryAfterHeaders(3))
     }
-    if (readFailed) return errorResponse(CODES.NETWORK, "上游事件流读到一半连接中断", 504, retryAfterHeaders(2))
+    if (read.failed) return errorResponse(CODES.NETWORK, "上游事件流读到一半连接中断", 504, retryAfterHeaders(2))
+    const text = read.text
     const folded = sseTextToCompletion(text)
     if (folded && !folded.error) return jsonResponse(rewriteModelInPayload(folded, modelFixup), 200)
     const payload = folded?.error ? folded : parseJson(text)
@@ -289,15 +332,14 @@ export async function normalizeResponse(res, { stream = false, modelFixup = true
 
   if (/^(image|audio|video)\//i.test(contentType) || /octet-stream/i.test(contentType)) return res
 
-  let text = ""
-  let readFailed = false
-  try {
-    text = await res.text()
-  } catch {
-    readFailed = true
+  const read = await readTextBounded(res, idleTimeoutMs)
+  if (read.stalled) {
+    releaseBody(res)
+    return errorResponse(CODES.TIMEOUT, `上游 ${Math.round(idleTimeoutMs / 1000)} 秒没有吐完响应正文`, 504, retryAfterHeaders(3))
   }
   // 读失败不是「上游给了空响应」：那是连接中断，按可重试的网络错误上报。
-  if (readFailed) return errorResponse(CODES.NETWORK, "上游响应体读到一半连接中断", 504, retryAfterHeaders(2))
+  if (read.failed) return errorResponse(CODES.NETWORK, "上游响应体读到一半连接中断", 504, retryAfterHeaders(2))
+  const text = read.text
   let payload = parseJson(text)
   // 非 200 的事件流：错误也装在 SSE 帧里，不折出来就会按上游原文分类（额度耗尽被当限流无限重试）。
   if (isSse && !payload) {

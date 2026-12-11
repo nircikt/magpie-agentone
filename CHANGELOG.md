@@ -1,5 +1,17 @@
 # CHANGELOG
 
+## 1.0.6
+
+第六轮全面自检（这次挖错误分类的词序、响应正文的读体上限、看门狗的绕过路径、入站 header），再修 5 项，其中 2 项是**永久挂死**：
+
+- **内部故障文案提到 credits 就被判「额度耗尽」**：`no\s+credits` 命中了 `provider_error: … no credits were charged`（这是"没扣你钱"的安抚话），加上弱额度词抢在 provider 判定之前，上游内部故障被折成 **429 credits_exhausted + Retry-After 3600** —— 宿主一小时不重试，还提示用户去充值。现在强额度词收紧为 `no credits left/remaining/available`，且 provider 判定优先于弱额度词。复现→修复：`429 credits_exhausted retry-after:3600` → `502 provider_error retry-after:3`；真耗尽文案（no credits left / insufficient balance / credits exhausted / 余额不足 / out of credits）仍全部判 credit。
+- **非流式响应正文没有读体上限（永久挂死）**：首字节看门狗在响应头到达时就停表，之后 `await res.text()` 没有任何截止时间 —— 上游"200 之后一个字节都不吐"会让请求永久挂住。现在两条读体路径（普通 JSON、SSE 折非流式）都走 `readTextBounded`，超时取消连接并报 **504 timeout**。复现→修复：`HUNG（>2.5s 无响应）` → `504 上游 1 秒没有吐完响应正文`。
+- **`modelFixup:false` 的流绕过空闲看门狗（永久挂死）**：关掉模型改写时直接 `return res`，"200 + 只有 keepalive" 永久挂住。现在照样套看门狗，只是不改写模型字段。复现→修复：`HUNG` → 1 秒后收到 `stream_idle` 错误帧 + `[DONE]`，原始 keepalive 帧保留。
+- **只有工具调用时 `finish_reason` 报 `stop`**：上游 `finish_reason:null` 的纯 tool_calls 消息被伪造成"已结束的纯文本回复"，宿主可能丢掉工具调用。现在按 `tool_calls` 收尾。复现→修复：`["stop"]` → `["tool_calls"]`。
+- **入站非法 header 值炸掉整个请求**：`new Headers({...})` 遇到含换行的值抛 `TypeError`，直接从 relay 里逃出去（不是 OpenAI 形状的错误体）。现在逐条设置、坏值丢弃。复现→修复：`THREW TypeError Headers.append: "bad\nvalue" is an invalid header value` → `200 {}`。
+
+质量门：**74 个单测 + 51 项静态自查全绿**。
+
 ## 1.0.5
 
 第五轮全面自检（这次挖粘贴登录的鉴权判定、本机导入的子进程、会话到期时间、usage 缓存淘汰），再修 5 项，每条先复现再修：

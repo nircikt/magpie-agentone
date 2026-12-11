@@ -14,8 +14,9 @@ export function isPayloadLine(line) {
   return text.startsWith("data:")
 }
 
-export function sseStreamWithModelFixup(upstream, { model = MODEL_ID, idleTimeoutMs = SSE_IDLE_TIMEOUT_MS, onIdle } = {}) {
+export function sseStreamWithModelFixup(upstream, { model = MODEL_ID, idleTimeoutMs = SSE_IDLE_TIMEOUT_MS, onIdle, rewrite = true } = {}) {
   if (!upstream || typeof upstream.getReader !== "function") return upstream
+  const fixLine = (line) => (rewrite ? rewriteModelLine(line) : line)
 
   const reader = upstream.getReader()
   const decoder = new TextDecoder()
@@ -69,7 +70,7 @@ export function sseStreamWithModelFixup(upstream, { model = MODEL_ID, idleTimeou
             // 冲刷解码器里残留的多字节尾巴，否则最后一个字符可能被吞掉。
             pending += decoder.decode()
             if (pending) {
-              controller.enqueue(encoder.encode(rewriteModelLine(pending)))
+              controller.enqueue(encoder.encode(fixLine(pending)))
               pending = ""
             }
             try {
@@ -90,7 +91,7 @@ export function sseStreamWithModelFixup(upstream, { model = MODEL_ID, idleTimeou
               controller.enqueue(encoder.encode("\n"))
               continue
             }
-            controller.enqueue(encoder.encode(`${rewriteModelLine(line)}\n`))
+            controller.enqueue(encoder.encode(`${fixLine(line)}\n`))
           }
         }
       }
@@ -130,7 +131,8 @@ export function contentToSse(payload, { id, model = MODEL_ID } = {}) {
   const delta = { role: "assistant" }
   if (typeof message.content === "string" && message.content) delta.content = message.content
   if (Array.isArray(message.tool_calls) && message.tool_calls.length) delta.tool_calls = message.tool_calls
-  frames.push({ ...base, choices: [{ index: 0, delta, finish_reason: choice.finish_reason ?? "stop" }] })
+  // 只有工具调用时不能报 stop：宿主会当成「已结束的纯文本回复」而丢掉 tool_calls。
+  frames.push({ ...base, choices: [{ index: 0, delta, finish_reason: choice.finish_reason ?? (delta.tool_calls ? "tool_calls" : "stop") }] })
   if (payload.usage) frames.push({ ...base, choices: [], usage: payload.usage })
   return frames
 }

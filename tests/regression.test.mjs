@@ -3,7 +3,7 @@ import test from "node:test"
 import { readFileSync } from "node:fs"
 import { CODES, deviceTokenError, retryAfterHeaders, retryAfterOf, retryAfterSeconds } from "../src/errors.mjs"
 import { classifyRejection, createRelay, normalizeResponse } from "../src/relay.mjs"
-import { isPayloadLine, sseTextToCompletion, sseStreamWithModelFixup } from "../src/sse.mjs"
+import { isPayloadLine, sseTextToCompletion, sseStreamWithModelFixup, contentToSse } from "../src/sse.mjs"
 import { normalizeSecret, tokenOf } from "../src/token.mjs"
 import { renewalRecord, verifySession, accountOf } from "../src/session.mjs"
 import { waitForDeviceToken } from "../src/device.mjs"
@@ -448,4 +448,66 @@ test("usage 缓存按写入时间淘汰，不赶走最热令牌", async () => {
   await read(A)
   assert.equal(calls.length,before,"最热的令牌被误淘汰")
   assert.deepEqual(calls,["AA","BB","AA","CC"])
+})
+
+const sleep=(ms)=>new Promise((r)=>setTimeout(r,ms))
+const neverBody=()=>new ReadableStream({start(){}})
+const nonStreamBody=JSON.stringify({model:"agent-one-auto",messages:[]})
+
+test("内部故障文案提到 credits 不判额度耗尽", async () => {
+  const text=JSON.stringify({error:{message:"provider_error: request didn't go through, no credits were charged",code:"provider_error",type:"provider_error"}})
+  assert.equal(classifyRejection(403,text,JSON.parse(text)).kind,"provider")
+  const relay=createRelay({token:TOKEN,fetchImpl:async()=>new Response(text,{status:403,headers:{"content-type":"application/json"}})})
+  const res=await relay(CHAT,{method:"POST",body:chatBody})
+  assert.equal(res.status,502)
+  assert.equal((await res.json()).error.code,CODES.PROVIDER_ERROR)
+  assert.equal(res.headers.get("retry-after"),"3")
+})
+
+test("真额度耗尽文案仍判 credit", () => {
+  for(const said of ["no credits left","insufficient balance","credits exhausted","余额不足，请充值","out of credits"]){
+    assert.equal(classifyRejection(429,JSON.stringify({error:{message:said}}),{error:{message:said}}).kind,"credit",said)
+  }
+})
+
+test("非流式正文不来有截止时间，不永久挂住", async () => {
+  const relay=createRelay({token:TOKEN,idleTimeoutMs:1000,fetchImpl:async()=>new Response(neverBody(),{status:200,headers:{"content-type":"application/json"}})})
+  const out=await Promise.race([
+    relay(CHAT,{method:"POST",body:nonStreamBody}).then(async(r)=>({status:r.status,code:(await r.json()).error.code})),
+    sleep(2500).then(()=>"HUNG"),
+  ])
+  assert.notEqual(out,"HUNG")
+  assert.equal(out.status,504)
+  assert.equal(out.code,CODES.TIMEOUT)
+})
+
+test("SSE 折非流式时正文不来也有截止时间", async () => {
+  const relay=createRelay({token:TOKEN,idleTimeoutMs:1000,fetchImpl:async()=>new Response(neverBody(),{status:200,headers:{"content-type":"text/event-stream"}})})
+  const out=await Promise.race([
+    relay(CHAT,{method:"POST",body:nonStreamBody}).then(async(r)=>r.status),
+    sleep(2500).then(()=>"HUNG"),
+  ])
+  assert.equal(out,504)
+})
+
+test("modelFixup=false 的流也套空闲看门狗", async () => {
+  const stalled=new ReadableStream({start(c){c.enqueue(new TextEncoder().encode(": keepalive\n\n"))}})
+  const relay=createRelay({token:TOKEN,modelFixup:false,idleTimeoutMs:1000,fetchImpl:async()=>new Response(stalled,{status:200,headers:{"content-type":"text/event-stream"}})})
+  const res=await relay(CHAT,{method:"POST",body:JSON.stringify({model:"agent-one-auto",messages:[],stream:true})})
+  const text=await Promise.race([res.text(),sleep(2500).then(()=>"HUNG")])
+  assert.notEqual(text,"HUNG")
+  assert.ok(text.includes("stream_idle"),text.slice(0,120))
+  assert.ok(text.includes(": keepalive"),"原始帧应保留")
+})
+
+test("只有 tool_calls 时 finish_reason 是 tool_calls", () => {
+  const payload={id:"x",choices:[{index:0,message:{role:"assistant",content:null,tool_calls:[{id:"c1",type:"function",function:{name:"f",arguments:"{}"}}]},finish_reason:null}]}
+  const frames=contentToSse(payload)
+  assert.equal(frames[0].choices[0].finish_reason,"tool_calls")
+})
+
+test("入站非法 header 值不炸整个请求", async () => {
+  const relay=createRelay({token:TOKEN,fetchImpl:async()=>new Response("{}",{status:200,headers:{"content-type":"application/json"}})})
+  const res=await relay(CHAT,{method:"POST",body:chatBody,headers:{"x-trace":"bad\nvalue"}})
+  assert.equal(res.status,200)
 })

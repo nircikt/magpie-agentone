@@ -302,7 +302,7 @@ check("子进程超时兜底", () => {
 
 check("响应体读中断报网络错误", () => {
   const source = read("src/relay.mjs")
-  assert((source.match(/readFailed/g) ?? []).length >= 6, "读失败仍被当成空响应")
+  assert((source.match(/read\.failed/g) ?? []).length >= 2, "读失败仍被当成空响应")
   assert(source.includes("上游响应体读到一半连接中断"), "非流式读失败未分类")
   assert(source.includes("上游事件流读到一半连接中断"), "SSE 折叠读失败未分类")
   return "504 network_error ×2"
@@ -312,6 +312,44 @@ check("usage 缓存按写入序淘汰", () => {
   const source = read("src/usage.mjs")
   assert(/remember[\s\S]{0,260}cache\.delete\(token\)/.test(source), "Map.set 不挪位置，最热令牌会被赶走")
   return "delete + set"
+})
+
+check("内部故障不被弱额度词盖过", () => {
+  const source = read("src/relay.mjs")
+  const provider = source.indexOf("if (PROVIDER_RE.test(haystack))")
+  const weak = source.indexOf("if (CREDIT_WEAK_RE.test(haystack))")
+  assert(provider > 0 && weak > provider, "弱额度词仍抢在 provider 判定之前")
+  assert(source.includes("no\\s+credits\\s+(?:left|remaining|available)"), "no credits were charged 仍被当耗尽")
+  return "provider > weak credit"
+})
+
+check("非流式读体有截止时间", () => {
+  const source = read("src/relay.mjs")
+  assert(source.includes("async function readTextBounded"), "缺少有界读体")
+  assert((source.match(/readTextBounded\(res, idleTimeoutMs\)/g) ?? []).length === 2, "两条读体路径都要有界")
+  assert(source.includes("releaseBody(res)"), "超时后未释放连接")
+  return "readTextBounded ×2"
+})
+
+check("modelFixup=false 也套看门狗", () => {
+  const source = read("src/relay.mjs")
+  assert(!source.includes("if (!modelFixup) return res"), "关掉改写就绕过看门狗")
+  assert(source.includes("rewrite: modelFixup"), "未按 rewrite 开关传参")
+  const sse = read("src/sse.mjs")
+  assert(sse.includes("rewrite = true") && sse.includes("fixLine"), "sse 未支持 rewrite 开关")
+  return "rewrite 开关"
+})
+
+check("工具调用不报 stop", () => {
+  const source = read("src/sse.mjs")
+  assert(source.includes('delta.tool_calls ? "tool_calls" : "stop"'), "只有工具调用时仍报 stop")
+  return "tool_calls"
+})
+
+check("入站 header 非法值不炸请求", () => {
+  const source = read("src/relay.mjs")
+  assert(/mergeHeaders[\s\S]{0,700}try\s*\{\s*out\.set/.test(source), "out.set 未做逐条兜底")
+  return "逐条 try/catch"
 })
 
 check("usage 缓存与 inflight 去重", () => {
