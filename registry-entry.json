@@ -1,0 +1,14 @@
+{
+  "name": "AgentOne",
+  "description": "AgentOne provider with browser device login, keyring import, one auto-routing model and a hardened OpenAI-compatible relay.",
+  "providers": {
+    "agentone": {
+      "id": "agentone",
+      "name": "AgentOne",
+      "website": "https://www.agent-one.dev"
+    }
+  },
+  "install": "magpie plugin add github:nircikt/magpie-agentone",
+  "homepage": "https://github.com/nircikt/magpie-agentone",
+  "license": "MIT"
+}

@@ -1,0 +1,347 @@
+import os from "node:os"
+import path from "node:path"
+import { readFile } from "node:fs/promises"
+
+import { normalizeSecret, looksLikeToken } from "./token.mjs"
+
+export const SECRET_SERVICES = ["dev.agent-one", "com.agentone.app"]
+export const SECRET_KEYS = ["agent-one-web-auth-token", "AGENT_ONE_API_KEY"]
+export const ENV_TOKEN = "MAGPIE_AGENTONE_TOKEN"
+
+const RUN_TIMEOUT_MS = 15_000
+const WINDOWS_CACHE_MS = 30_000
+
+export function targetsOf(services = SECRET_SERVICES, keys = SECRET_KEYS) {
+  const out = []
+  for (const service of services) for (const key of keys) out.push(`${key}.${service}`)
+  return out
+}
+
+export function defaultRun(file, args = [], { env = process.env, timeout = RUN_TIMEOUT_MS, input } = {}) {
+  return import("node:child_process").then(
+    ({ spawn }) =>
+      new Promise((resolve) => {
+        let child
+        try {
+          child = spawn(file, args, { env, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] })
+        } catch (error) {
+          resolve({ code: -1, stdout: "", stderr: String(error?.message ?? error), missing: true })
+          return
+        }
+        let stdout = ""
+        let stderr = ""
+        let settled = false
+        const finish = (code, missing = false) => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          resolve({ code: typeof code === "number" ? code : -1, stdout, stderr, ...(missing ? { missing: true } : {}) })
+        }
+        const timer = setTimeout(() => {
+          try {
+            child.kill()
+          } catch {}
+          finish(-2)
+        }, Math.max(1_000, timeout))
+        child.stdout?.setEncoding?.("utf8")
+        child.stderr?.setEncoding?.("utf8")
+        child.stdout?.on("data", (chunk) => {
+          stdout += chunk
+        })
+        child.stderr?.on("data", (chunk) => {
+          stderr += chunk
+        })
+        child.on("error", (error) => {
+          stderr += String(error?.message ?? error)
+          finish(-1, error?.code === "ENOENT")
+        })
+        child.on("close", (code) => finish(code))
+        try {
+          if (input !== undefined) child.stdin?.end(input)
+          else child.stdin?.end()
+        } catch {}
+      })
+  )
+}
+
+export async function importLocalToken({
+  platform = process.platform,
+  run,
+  env = process.env,
+  home = os.homedir(),
+  timeout = RUN_TIMEOUT_MS,
+  now = () => Date.now(),
+  windowsCache = true,
+} = {}) {
+  const exec = run ?? ((file, args, opts) => defaultRun(file, args, { env, timeout, ...opts }))
+  const notes = []
+
+  const fromEnv = normalizeSecret(env[ENV_TOKEN])
+  if (looksLikeToken(fromEnv)) return { token: fromEnv, source: ENV_TOKEN, key: "", service: "", notes }
+
+  const fromFile = await readTokenFile({ env, home })
+  if (looksLikeToken(fromFile)) return { token: fromFile, source: "token file", key: "", service: "", notes }
+
+  if (platform === "win32") {
+    if (windowsCache) {
+      const hit = cachedWindowsWindows(now)
+      if (hit) return { ...hit, notes }
+    }
+    const hit = await fromWindowsCredential(exec, notes, timeout)
+    if (hit) {
+      storeWindowsCache(now, hit)
+      return hit
+    }
+  } else if (platform === "darwin") {
+    const hit = await fromMacKeychain(exec, notes)
+    if (hit) return hit
+  } else if (platform === "linux") {
+    const hit = (await fromSecretTool(exec, notes)) || (await fromKeyctl(exec, notes))
+    if (hit) return hit
+  } else {
+    notes.push(`不支持的本机平台：${platform}`)
+  }
+
+  return { token: "", source: "", key: "", service: "", notes }
+}
+
+let windowsCacheEntry = { at: 0, value: null }
+
+function cachedWindowsWindows(now) {
+  if (!windowsCacheEntry.value) return null
+  if (now() - windowsCacheEntry.at > WINDOWS_CACHE_MS) return null
+  return windowsCacheEntry.value
+}
+
+function storeWindowsCache(now, value) {
+  windowsCacheEntry = { at: now(), value: { ...value, notes: [] } }
+}
+
+export function resetLocalCache() {
+  windowsCacheEntry = { at: 0, value: null }
+}
+
+async function readTokenFile({ env, home }) {
+  const candidates = []
+  if (env.AGENTONE_TOKEN_FILE) candidates.push(env.AGENTONE_TOKEN_FILE)
+  const configHome = env.XDG_CONFIG_HOME || path.join(home, ".config")
+  candidates.push(path.join(configHome, "agentone", "token"))
+  candidates.push(path.join(home, ".agentone", "token"))
+  for (const file of candidates) {
+    try {
+      const text = await readFile(file, "utf8")
+      const token = normalizeSecret(text)
+      if (looksLikeToken(token)) return token
+    } catch {}
+  }
+  return ""
+}
+
+const PS_SCRIPT = String.raw`
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class MagpieAgentOneCred {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct CREDENTIAL {
+        public UInt32 Flags;
+        public UInt32 Type;
+        public IntPtr TargetName;
+        public IntPtr Comment;
+        public System.Runtime.InteropServices.ComTypes.FILETIME LastWritten;
+        public UInt32 CredentialBlobSize;
+        public IntPtr CredentialBlob;
+        public UInt32 Persist;
+        public UInt32 AttributeCount;
+        public IntPtr Attributes;
+        public IntPtr TargetAlias;
+        public IntPtr UserName;
+    }
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool CredRead(string target, UInt32 type, UInt32 flags, out IntPtr credential);
+
+    [DllImport("advapi32.dll")]
+    static extern void CredFree(IntPtr buffer);
+
+    public static string ReadBase64(string target) {
+        IntPtr ptr;
+        if (!CredRead(target, 1, 0, out ptr)) { return null; }
+        try {
+            CREDENTIAL cred = Marshal.PtrToStructure<CREDENTIAL>(ptr);
+            if (cred.CredentialBlobSize == 0) { return ""; }
+            byte[] blob = new byte[cred.CredentialBlobSize];
+            Marshal.Copy(cred.CredentialBlob, blob, 0, (int)cred.CredentialBlobSize);
+            return Convert.ToBase64String(blob);
+        } finally {
+            CredFree(ptr);
+        }
+    }
+}
+'@
+$targets = ($env:MAGPIE_AGENTONE_TARGETS -split ';') | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+foreach ($target in $targets) {
+    $value = [MagpieAgentOneCred]::ReadBase64($target)
+    if ($null -ne $value) { Write-Output ($target + '|' + $value) }
+}
+`
+
+export function parseWindowsOutput(stdout) {
+  const rows = []
+  for (const line of String(stdout ?? "").split(/\r?\n/)) {
+    const text = line.trim()
+    if (!text) continue
+    const idx = text.indexOf("|")
+    if (idx <= 0) continue
+    const target = text.slice(0, idx)
+    const blob = text.slice(idx + 1)
+    const token = normalizeSecret(decodeWindowsBlob(blob))
+    if (looksLikeToken(token)) rows.push({ target, token })
+    else rows.push({ target, token: "" })
+  }
+  return rows
+}
+
+async function fromWindowsCredential(exec, notes, timeout) {
+  const script = Buffer.from(PS_SCRIPT, "utf16le").toString("base64")
+  const args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", script]
+  const env = { ...process.env, MAGPIE_AGENTONE_TARGETS: targetsOf().join(";") }
+
+  let res = null
+  let shell = "powershell"
+  for (const candidate of ["powershell", "pwsh"]) {
+    res = await exec(candidate, args, { env })
+    if (res.code !== -1 && !res.missing) {
+      shell = candidate
+      break
+    }
+    notes.push(`找不到 ${candidate}`)
+  }
+  if (!res || (res.code === -1 && res.missing)) {
+    notes.push("没有可用的 PowerShell，无法读取 Windows 凭据管理器")
+    return null
+  }
+  if (res.code !== 0) {
+    notes.push(`${shell} 退出码 ${res.code}${trimError(res.stderr)}`)
+    return null
+  }
+
+  const rows = parseWindowsOutput(res.stdout)
+  for (const row of rows) {
+    if (row.token) {
+      const [key, service] = splitTarget(row.target)
+      return { token: row.token, source: "Windows 凭据管理器", key, service, notes }
+    }
+  }
+  for (const target of targetsOf()) {
+    if (!rows.some((row) => row.target === target)) notes.push(`${target}：没有这条凭据`)
+  }
+  return null
+}
+
+export function splitTarget(target) {
+  const text = String(target ?? "")
+  for (const service of SECRET_SERVICES) {
+    if (text.endsWith(`.${service}`)) return [text.slice(0, -(service.length + 1)), service]
+  }
+  const idx = text.lastIndexOf(".")
+  if (idx <= 0) return [text, ""]
+  return [text.slice(0, idx), text.slice(idx + 1)]
+}
+
+export function decodeWindowsBlob(stdout) {
+  const b64 = String(stdout ?? "").trim().split(/\r?\n/).pop()?.trim() ?? ""
+  if (!b64) return ""
+  let bytes
+  try {
+    bytes = Buffer.from(b64, "base64")
+  } catch {
+    return ""
+  }
+  let text = bytes.toString("utf16le")
+  if (!/^[\x20-\x7e"'{}[\]:,\s]+$/.test(text)) {
+    const utf8 = bytes.toString("utf8")
+    if (/^[\x20-\x7e"'{}[\]:,\s]+$/.test(utf8)) text = utf8
+  }
+  return text.replace(/\u0000+$/g, "").replace(/\0+$/g, "")
+}
+
+async function fromMacKeychain(exec, notes) {
+  for (const service of SECRET_SERVICES) {
+    for (const key of SECRET_KEYS) {
+      const res = await exec("security", ["find-generic-password", "-s", service, "-a", key, "-w"], {})
+      if (res.code === 0) {
+        const token = normalizeSecret(res.stdout)
+        if (looksLikeToken(token)) return { token, source: "macOS 钥匙串", key, service, notes }
+        notes.push(`${service}/${key}：内容不像 token`)
+        continue
+      }
+      if (res.missing) {
+        notes.push("找不到 security 命令，跳过 macOS 钥匙串")
+        return null
+      }
+      if (res.code !== 44) notes.push(`${service}/${key}：security 退出码 ${res.code}${trimError(res.stderr)}`)
+    }
+  }
+  return null
+}
+
+const SECRET_TOOL_ATTRS = [
+  ["service", "username"],
+  ["service", "user"],
+  ["service", "account"],
+  ["application", "username"],
+  ["target"],
+]
+
+async function fromSecretTool(exec, notes) {
+  for (const service of SECRET_SERVICES) {
+    for (const key of SECRET_KEYS) {
+      for (const attrs of SECRET_TOOL_ATTRS) {
+        const args = ["lookup"]
+        if (attrs.length === 1) args.push(attrs[0], service)
+        else args.push(attrs[0], service, attrs[1], key)
+        const res = await exec("secret-tool", args, {})
+        if (res.code === 0) {
+          const token = normalizeSecret(res.stdout)
+          if (looksLikeToken(token)) return { token, source: "Secret Service", key, service, notes }
+        }
+        if (res.missing) {
+          notes.push("没有 secret-tool（libsecret 未安装），跳过 Secret Service")
+          return null
+        }
+      }
+    }
+  }
+  notes.push("Secret Service 里没找到 AgentOne 登录态")
+  return null
+}
+
+async function fromKeyctl(exec, notes) {
+  for (const service of SECRET_SERVICES) {
+    for (const key of SECRET_KEYS) {
+      const desc = `${service}:${key}`
+      const search = await exec("keyctl", ["search", "@u", "user", desc], {})
+      if (search.missing) {
+        notes.push("没有 keyctl / keyutils，跳过 kernel keyring")
+        return null
+      }
+      if (search.code !== 0) continue
+      const id = String(search.stdout ?? "").trim().split(/\s+/).pop() ?? ""
+      if (!/^\d+$/.test(id)) continue
+      const print = await exec("keyctl", ["print", id], {})
+      if (print.code !== 0) continue
+      const token = normalizeSecret(print.stdout)
+      if (looksLikeToken(token)) return { token, source: "kernel keyring", key, service, notes }
+    }
+  }
+  return null
+}
+
+function trimError(stderr) {
+  const text = String(stderr ?? "").trim().replace(/\s+/g, " ")
+  return text ? ` · ${text.slice(0, 160)}` : ""
+}
+

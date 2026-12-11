@@ -1,0 +1,142 @@
+import { readFileSync, readdirSync, statSync } from "node:fs"
+import { fileURLToPath } from "node:url"
+import { dirname, join, relative } from "node:path"
+
+const root = dirname(fileURLToPath(import.meta.url))
+const repoRoot = join(root, "..")
+const read = (name) => readFileSync(new URL(`../${name}`, import.meta.url), "utf8")
+const pkg = JSON.parse(read("package.json"))
+
+const checks = []
+const check = (name, fn) => {
+  try {
+    const detail = fn()
+    checks.push({ name, ok: true, detail })
+  } catch (error) {
+    checks.push({ name, ok: false, detail: error.message })
+  }
+}
+const assert = (condition, message) => {
+  if (!condition) throw new Error(message)
+}
+
+check("入口只导出一个插件工厂", () => {
+  const source = read("index.mjs")
+  const named = [...source.matchAll(/^export (?:const|async function|function)\s+(\w+)/gm)].map((m) => m[1])
+  assert(named.length === 1, `具名导出 ${named.length} 个：${named.join(",")}`)
+  assert(/^export default AgentOneProviderPlugin$/m.test(source), "缺 default 导出")
+  return named.join(",")
+})
+
+check("图标是合法的 SVG data URI", () => {
+  const icon = pkg.magpie.icon
+  assert(icon.startsWith("data:image/svg+xml;base64,"), "图标不是 SVG data URI")
+  const svg = Buffer.from(icon.slice(26), "base64").toString("utf8")
+  assert(svg.includes("<svg") && svg.includes("</svg>"), "base64 解不出 SVG")
+  return `${svg.length} 字节`
+})
+
+check("provider 元数据与并发闸门", () => {
+  assert(pkg.magpie.providers.agentone.id === "agentone", "provider id 不对")
+  assert(pkg.magpie.maxConcurrency === 1, "maxConcurrency 必须是 1")
+  return "agentone / maxConcurrency 1"
+})
+
+check("模型表只有一个 agent-one-auto", () => {
+  const source = read("src/constants.mjs")
+  assert(source.includes('MODEL_ID = "agent-one-auto"'), "模型 id 不对")
+  return "agent-one-auto"
+})
+
+check("六种钩子齐全", () => {
+  const source = read("index.mjs")
+  for (const name of ["config", "authorize", "refresh", "loader", "usage", "models"]) {
+    assert(source.includes(name), `缺 ${name}`)
+  }
+  return "config/methods/refresh/loader/usage/models"
+})
+
+check("模型能力五类布尔齐全", () => {
+  const source = read("src/model.mjs")
+  for (const key of ["text", "image", "audio", "video", "pdf"]) {
+    assert(new RegExp(`${key}:\\s*(true|false)`).test(source), `缺 ${key}`)
+  }
+  return "text/image/audio/video/pdf"
+})
+
+check("凭据顶层且没有伪 refresh 字段", () => {
+  const source = read("src/session.mjs")
+  assert(source.includes("access: token"), "access 不在顶层")
+  assert(!source.includes('refresh: ""'), "存在伪 refresh 字段")
+  return "access 顶层，无 refresh:\"\""
+})
+
+check("三种登录方式齐全", () => {
+  const source = read("index.mjs")
+  for (const label of ["浏览器登录", "从本机导入", "session token"]) {
+    assert(source.includes(label), `缺 ${label}`)
+  }
+  return "浏览器登录 / 从本机导入 / session token"
+})
+
+check("429 合成必带 Retry-After", () => {
+  const source = read("src/relay.mjs")
+  assert(source.includes("retryAfterHeaders("), "没有 Retry-After 生成")
+  const errors = read("src/errors.mjs")
+  assert(errors.includes("retry-after"), "errors.mjs 没有 retry-after")
+  return "retryAfterHeaders"
+})
+
+check("SSE 空闲看门狗", () => {
+  const source = read("src/sse.mjs")
+  assert(source.includes("idleTimer"), "没有空闲计时器")
+  assert(source.includes("reader.cancel"), "没有 early cancel")
+  return "idleTimer + cancel"
+})
+
+check("usage 缓存与 inflight 去重", () => {
+  const source = read("src/usage.mjs")
+  assert(source.includes("USAGE_CACHE_MS") && source.includes("USAGE_CACHE_FAIL_MS"), "缺 TTL 分档")
+  assert(source.includes("inflight"), "缺 inflight")
+  return "60s/5s + inflight"
+})
+
+check("Windows 凭据只 spawn 一次 PowerShell", () => {
+  const source = read("src/local.mjs")
+  assert(source.includes("MAGPIE_AGENTONE_TARGETS"), "没有批量 target")
+  assert(!source.includes("MAGPIE_AGENTONE_TARGET:"), "仍然单 target spawn")
+  return "一次 spawn 批量读取"
+})
+
+check("仓库里没有真 token", () => {
+  const files = []
+  const walk = (dir) => {
+    for (const name of readdirSync(dir)) {
+      if (name === ".git" || name === "node_modules") continue
+      const path = join(dir, name)
+      if (statSync(path).isDirectory()) walk(path)
+      else if (/\.(mjs|js|json|md|yml)$/.test(name)) files.push(path)
+    }
+  }
+  walk(repoRoot)
+  for (const file of files) {
+    const text = readFileSync(file, "utf8")
+    assert(!/[A-Za-z0-9]{32}/.test(text.replace(/[A-Za-z0-9+/=]{40,}/g, '').replace(/TESTONLY[A-Za-z0-9]*/g, "")), `可能含 token：${relative(repoRoot, file)}`)
+  }
+  return `${files.length} 个文件`
+})
+
+check("package.json files 覆盖全部实现", () => {
+  for (const name of ["index.mjs", "src", "README.md", "CHANGELOG.md", "registry-entry.json", "LICENSE"]) {
+    assert(pkg.files.includes(name), `files 缺 ${name}`)
+  }
+  return pkg.files.join(", ")
+})
+
+let passed = 0
+for (const item of checks) {
+  console.log(`${item.ok ? "✔" : "✖"} ${item.name} —— ${item.detail}`)
+  if (item.ok) passed += 1
+}
+console.log(`\n${passed} passed, ${checks.length - passed} failed`)
+if (passed !== checks.length) process.exitCode = 1

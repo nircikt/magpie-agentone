@@ -1,0 +1,41 @@
+export const PROVIDER = "agentone"
+export const PROVIDER_NAME = "AgentOne"
+
+export const ORIGIN = "https://www.agent-one.dev"
+export const WEBSITE = `${ORIGIN}/`
+export const BASE = `${ORIGIN}/api/openai-compat/v1`
+export const SDK = "@ai-sdk/openai-compatible"
+
+export const DEVICE_CODE_PATH = "/api/auth/device/code"
+export const DEVICE_TOKEN_PATH = "/api/auth/device/token"
+export const SESSION_PATH = "/api/auth/get-session"
+export const CUSTOMER_STATE_PATH = "/api/auth/customer/state"
+
+export const CLIENT_ID = "agent-one-desktop"
+export const GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code"
+export const VERIFICATION_URI = `${ORIGIN}/device`
+
+export const MODEL_ID = "agent-one-auto"
+export const MODEL_LABEL = "AgentOne Auto"
+export const CONTEXT_WINDOW = 100_000
+export const MAX_OUTPUT_TOKENS = 32_000
+
+export const REQUEST_TIMEOUT_MS = 20_000
+export const USAGE_TIMEOUT_MS = 8_000
+export const DEVICE_TTL_MS = 1_800_000
+export const DEVICE_INTERVAL_S = 5
+
+export const REFRESH_LEAD_MS = 6 * 60 * 60 * 1000
+export const USAGE_CACHE_MS = 60_000
+export const USAGE_CACHE_FAIL_MS = 5_000
+export const SSE_IDLE_TIMEOUT_MS = 30_000
+
+export const CLIENT_NAME = "magpie-agentone"
+
+
+
+
+
+
+
+export const ICON = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHJlY3Qgd2lkdGg9IjI0IiBoZWlnaHQ9IjI0IiByeD0iNSIgZmlsbD0iIzExMTgyNyIvPjxwYXRoIGQ9Ik01LjUgMTcuNVY2LjVoMy40bDMuMSA2LjIgMy4xLTYuMmgzLjR2MTFoLTN2LTYuM2wtMi41IDQuOWgtMi4xbC0yLjUtNC45djYuM3oiIGZpbGw9IiNmZmYiLz48L3N2Zz4="

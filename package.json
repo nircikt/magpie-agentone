@@ -1,0 +1,44 @@
+{
+  "name": "@nircikt/magpie-agentone",
+  "version": "1.0.0",
+  "description": "magpie provider for AgentOne (agent-one.dev): device-code browser login, import of the desktop app's keyring token, one auto-routing model, credits card, hardened relay for the OpenAI-compatible gateway.",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": "./index.mjs",
+  "files": [
+    "index.mjs",
+    "src",
+    "README.md",
+    "CHANGELOG.md",
+    "registry-entry.json",
+    "LICENSE"
+  ],
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "provider",
+    "agentone",
+    "agent-one",
+    "openai-compatible"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "check": "node scripts/check.mjs"
+  },
+  "magpie": {
+    "name": "AgentOne",
+    "providers": {
+      "agentone": {
+        "id": "agentone",
+        "name": "AgentOne",
+        "website": "https://www.agent-one.dev"
+      }
+    },
+    "maxConcurrency": 1,
+    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHJlY3Qgd2lkdGg9IjI0IiBoZWlnaHQ9IjI0IiByeD0iNSIgZmlsbD0iIzExMTgyNyIvPjxwYXRoIGQ9Ik01LjUgMTcuNVY2LjVoMy40bDMuMSA2LjIgMy4xLTYuMmgzLjR2MTFoLTN2LTYuM2wtMi41IDQuOWgtMi4xbC0yLjUtNC45djYuM3oiIGZpbGw9IiNmZmYiLz48L3N2Zz4="
+  }
+}
