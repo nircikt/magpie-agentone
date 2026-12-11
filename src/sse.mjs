@@ -139,7 +139,11 @@ export function contentToSse(payload, { id, model = MODEL_ID } = {}) {
     }))
   }
   // 只有工具调用时不能报 stop：宿主会当成「已结束的纯文本回复」而丢掉 tool_calls。
-  frames.push({ ...base, choices: [{ index: 0, delta, finish_reason: choice.finish_reason ?? (delta.tool_calls ? "tool_calls" : "stop") }] })
+  // 上游不规范时会给 "stop"+tool_calls（OpenAI 规范此场景必须是 "tool_calls"），一并纠正。
+  const hasToolCalls = Boolean(delta.tool_calls)
+  const finishRaw = choice.finish_reason ?? (hasToolCalls ? "tool_calls" : "stop")
+  const finishOut = hasToolCalls && finishRaw === "stop" ? "tool_calls" : finishRaw
+  frames.push({ ...base, choices: [{ index: 0, delta, finish_reason: finishOut }] })
   if (payload.usage) frames.push({ ...base, choices: [], usage: payload.usage })
   return frames
 }
@@ -212,12 +216,16 @@ export function sseTextToCompletion(text, { model = MODEL_ID } = {}) {
   if (reasoning) message.reasoning_content = reasoning
   if (tools.size) message.tool_calls = [...tools.entries()].sort((a, b) => a[0] - b[0]).map(([, v]) => v)
 
+  // 上游不规范时 "stop"+tool_calls 会让宿主丢掉工具调用：此时强制 "tool_calls"。
+  let finishOut = finish ?? (tools.size ? "tool_calls" : "stop")
+  if (tools.size && finishOut === "stop") finishOut = "tool_calls"
+
   return {
     id: id || "chatcmpl-agentone",
     object: "chat.completion",
     created: created || Math.floor(Date.now() / 1000),
     model,
-    choices: [{ index: 0, message, finish_reason: finish ?? (tools.size ? "tool_calls" : "stop") }],
+    choices: [{ index: 0, message, finish_reason: finishOut }],
     ...(usage ? { usage } : {}),
   }
 }

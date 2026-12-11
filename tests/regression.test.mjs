@@ -837,3 +837,29 @@ test("SSE 折回空正文也折 502", async () => {
   const res2=await normalizeResponse(new Response(ok,{status:200,headers:{"content-type":"text/event-stream"}}),{stream:false})
   assert.equal(res2.status,200)
 })
+
+// ── 第十三轮：上游 "stop"+tool_calls 必须纠正为 "tool_calls" ────────────
+
+test("contentToSse：上游显式 stop 但带 tool_calls 时纠正为 tool_calls", () => {
+  const payload={id:"x",choices:[{index:0,message:{role:"assistant",tool_calls:[{id:"c1",type:"function",function:{name:"get_weather",arguments:"{}"}}]},finish_reason:"stop"}]}
+  const frames=contentToSse(payload)
+  const last=frames[frames.length-1]
+  assert.equal(last.choices[0].finish_reason,"tool_calls")
+  assert.ok(last.choices[0].delta.tool_calls)
+})
+
+test("contentToSse：纯文本 stop 不被误改；上游 length 等其他值原样保留", () => {
+  const text={id:"x",choices:[{index:0,message:{role:"assistant",content:"hi"},finish_reason:"stop"}]}
+  assert.equal(contentToSse(text)[0].choices[0].finish_reason,"stop")
+  const length={id:"x",choices:[{index:0,message:{role:"assistant",content:"部分"},finish_reason:"length"}]}
+  assert.equal(contentToSse(length)[0].choices[0].finish_reason,"length")
+})
+
+test("sseTextToCompletion：stop+tool_calls 折回也纠正为 tool_calls", () => {
+  const sse='data: {"id":"x","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+  const out=sseTextToCompletion(sse)
+  assert.equal(out.choices[0].finish_reason,"tool_calls")
+  assert.equal(out.choices[0].message.tool_calls.length,1)
+  const textOnly='data: {"id":"x","choices":[{"index":0,"delta":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+  assert.equal(sseTextToCompletion(textOnly).choices[0].finish_reason,"stop")
+})

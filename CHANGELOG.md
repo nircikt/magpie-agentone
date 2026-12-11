@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## 1.0.13
+
+第十三轮全面自检（工具调用收尾语义），修 1 项：
+
+- **上游显式回 `finish_reason:"stop"` 但同时带 `tool_calls` 时原样透传，宿主丢掉工具调用**：1.0.8 只修了 `finish_reason` 为 null 的分支（`??` 兜底），漏了上游不规范地显式给 `"stop"` + `tool_calls` 的形态——OpenAI 规范此场景必须是 `"tool_calls"`。透传 `"stop"` 会让宿主把这条回复当「已结束的纯文本回复」，agent 的工具调用静默消失。现在 `contentToSse`（伪流式合成）与 `sseTextToCompletion`（SSE 折回）两条路径都在「有 tool_calls 且 finish 为 stop/null」时纠正为 `"tool_calls"`；纯文本的 `"stop"` 与上游的 `"length"` 等其他值原样保留。复现→修复：`contentToSse` stop+tool_calls `finish:"stop"` → `finish:"tool_calls"`；`sseTextToCompletion` 同 `stop` → `tool_calls`；纯文本 `stop` 保持 `stop`，`length` 保持 `length`。
+
+质量门：**105 个单测 + 68 项静态自查全绿**。
+
 ## 1.0.12
 
 第十二轮全面自检（空壳回答拦截），修 1 项：

@@ -342,8 +342,9 @@ check("modelFixup=false 也套看门狗", () => {
 
 check("工具调用不报 stop", () => {
   const source = read("src/sse.mjs")
-  assert(source.includes('delta.tool_calls ? "tool_calls" : "stop"'), "只有工具调用时仍报 stop")
-  return "tool_calls"
+  assert(source.includes('hasToolCalls ? "tool_calls" : "stop"'), "只有工具调用时仍报 stop")
+  assert(source.includes('finishRaw === "stop" ? "tool_calls" : finishRaw'), "上游显式 stop+tool_calls 未纠正")
+  return "tool_calls（含显式 stop 纠正）"
 })
 
 check("入站 header 非法值不炸请求", () => {
@@ -526,6 +527,13 @@ check("空壳 message 折 502", () => {
   assert(relay.includes("上游返回了空回答（choices 非空但 message 没有正文/工具调用/推理）"), "非流式路径没拦空壳")
   assert(relay.includes("上游事件流没有给出任何回答"), "SSE 折回路径没拦空壳")
   return "正文/推理/工具三形态都算回答"
+})
+
+check("stop+tool_calls 纠正为 tool_calls", () => {
+  const sse = read("src/sse.mjs")
+  assert(sse.includes('hasToolCalls && finishRaw === "stop" ? "tool_calls"'), "contentToSse 没纠正显式 stop")
+  assert(sse.includes('if (tools.size && finishOut === "stop") finishOut = "tool_calls"'), "sseTextToCompletion 没纠正显式 stop")
+  return "两条路径都纠正"
 })
 
 let passed = 0
