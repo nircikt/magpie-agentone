@@ -1085,3 +1085,44 @@ test("powershell 跑成功时只 spawn 一次，不浪费 pwsh", async () => {
   assert.deepEqual(calls, ["powershell"])
   assert.equal(out.token, "A".repeat(32))
 })
+
+// ── 第十八轮：SSE 多行 data 事件 / 末尾无换行 [DONE] ──────────────────────
+
+const MULTILINE_SSE =
+  'data: {"id":"x","choices":[{"index":0,"delta":\n' +
+  'data: {"content":"ok"},"finish_reason":"stop"}]}\n\n' +
+  'data: [DONE]\n\n'
+
+test("多行 data: 事件折非流式不再 502", async () => {
+  const res = await normalizeResponse(sse(MULTILINE_SSE), { stream: false })
+  assert.equal(res.status, 200)
+  const body = await res.json()
+  assert.equal(body.choices[0].message.content, "ok")
+})
+
+test("多行 data: 事件流式不再误补 upstream_error", async () => {
+  const text = await (await normalizeResponse(sse(MULTILINE_SSE), { stream: true, idleTimeoutMs: 2000 })).text()
+  assert.doesNotMatch(text, /upstream_error/)
+  assert.equal((text.match(/\[DONE\]/g) ?? []).length, 1)
+})
+
+test("末尾 [DONE] 没有换行时只补一个、不拼出畸形帧", async () => {
+  const raw = 'data: {"id":"x","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]'
+  const rs = new ReadableStream({
+    start(c) { c.enqueue(new TextEncoder().encode(raw)); c.close() },
+  })
+  const text = await (await normalizeResponse(new Response(rs, { status: 200, headers: { "content-type": "text/event-stream" } }), { stream: true, idleTimeoutMs: 2000 })).text()
+  assert.equal((text.match(/\[DONE\]/g) ?? []).length, 1)
+  assert.doesNotMatch(text, /\[DONE\]data:/)
+})
+
+test("多行 data: 错误事件仍能折成真实错误码", async () => {
+  const text =
+    'data: {"error":{"message":"model not found: gpt-4o",\n' +
+    'data: "type":"invalid_request_error"}}\n\n' +
+    'data: [DONE]\n\n'
+  const res = await normalizeResponse(sse(text), { stream: false })
+  assert.equal(res.status, 404)
+  const body = await res.json()
+  assert.equal(body.error.code, "model_not_found")
+})

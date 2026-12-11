@@ -69,6 +69,24 @@ export function sseStreamWithModelFixup(upstream, { model = MODEL_ID, idleTimeou
   let sawAnswer = false
   let sawError = false
   let sawDone = false
+  // SSE 允许一个事件拆成多条 data: 行、由空行分界后 join("\n") 再解析。
+  // 只有心跳/单行快路径不够：多行事件会被拆成两半各自解析失败，流式误补错误帧、
+  // 非流式折回 502（实测 multilineData 两路径都错）。
+  let dataParts = []
+
+  const noteFrameObject = (frame) => {
+    if (!frame || typeof frame !== "object") return
+    if (frame.error) sawError = true
+    else if (frameHasAnswer(frame)) sawAnswer = true
+  }
+  const flushDataParts = () => {
+    if (!dataParts.length) return
+    const joined = dataParts.join("\n")
+    dataParts = []
+    try {
+      noteFrameObject(JSON.parse(joined))
+    } catch {}
+  }
 
   const closeReader = () => {
     try {
@@ -78,16 +96,27 @@ export function sseStreamWithModelFixup(upstream, { model = MODEL_ID, idleTimeou
 
   const noteFrame = (line) => {
     const text = String(line ?? "").trim()
-    if (!text.startsWith("data:")) return
+    // 空行是一个 SSE 事件的边界：把攒下的多行 data 拼起来结算。
+    if (!text || !text.startsWith("data:")) {
+      flushDataParts()
+      return
+    }
     const body = text.slice(5).trim()
-    if (!body || body === "[DONE]") return
-    try {
-      const frame = JSON.parse(body)
-      if (frame && typeof frame === "object") {
-        if (frame.error) sawError = true
-        else if (frameHasAnswer(frame)) sawAnswer = true
-      }
-    } catch {}
+    if (!body || body === "[DONE]") {
+      flushDataParts()
+      return
+    }
+    dataParts.push(body)
+    // AgentOne 实际发的是单行完整 JSON：单行能解析就立刻结算，保留原快路径。
+    if (dataParts.length === 1) {
+      try {
+        const frame = JSON.parse(body)
+        if (frame && typeof frame === "object") {
+          noteFrameObject(frame)
+          dataParts = []
+        }
+      } catch {}
+    }
   }
 
   const armIdle = (controller) => {
@@ -130,7 +159,12 @@ export function sseStreamWithModelFixup(upstream, { model = MODEL_ID, idleTimeou
             pending += decoder.decode()
             if (pending) {
               noteFrame(pending)
-              controller.enqueue(encoder.encode(fixLine(pending)))
+              flushDataParts()
+              // 末尾 data: [DONE] 没带换行时不能再原样转发：收尾统一补一个，
+              // 否则会出现 "data: [DONE]data: [DONE]\n\n" 这种畸形帧（实测）。
+              if (!sawDone && !/^data:\s*\[DONE\]\s*$/i.test(pending.trim())) {
+                controller.enqueue(encoder.encode(fixLine(pending)))
+              }
               pending = ""
             }
             // 一条回答帧都没有（只有 [DONE]/心跳/usage）：补错误帧，别让宿主把空流当成功。
@@ -168,10 +202,9 @@ export function sseStreamWithModelFixup(upstream, { model = MODEL_ID, idleTimeou
             // 结束标记之后的内容帧是畸形注入：不再转发。
             if (sawDone) continue
             // 只有真正的 data 帧才续命：否则「200 + 只有 keepalive」会永久挂住。
-            if (isPayloadLine(line)) {
-              armIdle(controller)
-              noteFrame(line)
-            }
+            if (isPayloadLine(line)) armIdle(controller)
+            // 每行都过一遍：空行负责结算多行事件，注释帧由 noteFrame 自行忽略。
+            noteFrame(line)
             if (!line.trim()) {
               controller.enqueue(encoder.encode("\n"))
               continue
@@ -263,22 +296,19 @@ export function sseTextToCompletion(text, { model = MODEL_ID } = {}) {
   let lastToolIndex = 0
   let sawFrame = false
 
-  for (const line of String(text ?? "").split(/\r?\n/)) {
-    // [DONE] 是流结束标记：之后若还有畸形注入帧，绝不能继续累积正文。
-    if (/^data:\s*\[DONE\]\s*$/i.test(String(line ?? "").trim())) break
-    const frame = parseFrame(line)
-    if (!frame) continue
+  const takeFrame = (frame) => {
+    if (!frame) return
     sawFrame = true
     // 错误帧也可能带 choices: []（空数组仍是数组）：不能因此把错误丢掉。
     if (frame.error) {
       error = frame.error
-      if (!Array.isArray(frame.choices) || frame.choices.length === 0) continue
+      if (!Array.isArray(frame.choices) || frame.choices.length === 0) return
     }
     id ||= String(frame.id ?? "")
     created ||= Number(frame.created) || 0
     if (frame.usage && typeof frame.usage === "object") usage = frame.usage
     const choice = Array.isArray(frame.choices) ? frame.choices[0] : null
-    if (!choice) continue
+    if (!choice) return
     const delta = choice.delta ?? choice.message ?? {}
     if (typeof delta.content === "string") content += delta.content
     if (typeof delta.reasoning_content === "string") reasoning += delta.reasoning_content
@@ -298,6 +328,49 @@ export function sseTextToCompletion(text, { model = MODEL_ID } = {}) {
       }
     }
   }
+
+  // SSE 规范：一个事件的多条 data: 行要用 "\n" 拼接后再解析。
+  // 之前逐行 parse 会把合法的多行事件拆成两个半成品 → 折回 502。
+  let dataParts = []
+  const flushParts = () => {
+    if (!dataParts.length) return
+    const joined = dataParts.join("\n")
+    dataParts = []
+    try {
+      const value = JSON.parse(joined)
+      takeFrame(value && typeof value === "object" ? value : null)
+    } catch {}
+  }
+
+  for (const line of String(text ?? "").split(/\r?\n/)) {
+    const trimmed = String(line ?? "").trim()
+    // [DONE] 是流结束标记：之后若还有畸形注入帧，绝不能继续累积正文。
+    if (/^data:\s*\[DONE\]\s*$/i.test(trimmed)) {
+      flushParts()
+      break
+    }
+    if (!trimmed || !trimmed.startsWith("data:")) {
+      if (!trimmed) flushParts()
+      continue
+    }
+    const body = trimmed.slice(5).trim()
+    if (!body) {
+      flushParts()
+      continue
+    }
+    dataParts.push(body)
+    // 单行快路径：AgentOne 实际发的就是单行完整 JSON。
+    if (dataParts.length === 1) {
+      try {
+        const value = JSON.parse(body)
+        if (value && typeof value === "object") {
+          takeFrame(value)
+          dataParts = []
+        }
+      } catch {}
+    }
+  }
+  flushParts()
 
   if (!sawFrame) return null
   // 中途错误绝不能折成 200 正文：没有正常收尾（finish_reason）就一律按错误上报。

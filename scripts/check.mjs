@@ -557,6 +557,13 @@ check("stop+tool_calls 纠正为 tool_calls", () => {
   return "合成/折叠/透传三条路径都纠正"
 })
 
+check("SSE 多行 data 事件按规范拼接", () => {
+  const sseSrc = read("src/sse.mjs")
+  assert((sseSrc.match(/dataParts\.join\("\\n"\)/g) ?? []).length >= 2, "流式与非流式没有都做多行拼接")
+  assert(sseSrc.includes("if (!sawDone && !/^data:\\s*\\[DONE\\]\\s*$/i.test(pending.trim()))"), "末尾裸 [DONE] 会被重复转发")
+  return "两条路径都拼事件、收尾只发一个 [DONE]"
+})
+
 check("Windows 凭据 PowerShell 失败要回退下一个 shell", () => {
   const local = read("src/local.mjs")
   assert(local.includes('const attempt = await exec(candidate, args, { env })'), "没有逐个候选 spawn")
