@@ -24,7 +24,7 @@ export function frameHasAnswer(frame) {
   if (typeof delta.reasoning_content === "string" && delta.reasoning_content.trim()) return true
   // AgentOne 实际用的是 reasoning_details（数组），不是 OpenAI 的 reasoning_content。
   if (Array.isArray(delta.reasoning_details) && delta.reasoning_details.length > 0) return true
-  if (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) return true
+  if (Array.isArray(delta.tool_calls) && delta.tool_calls.some((c) => c && typeof c === "object")) return true
   return false
 }
 
@@ -374,17 +374,24 @@ export function sseTextToCompletion(text, { model = MODEL_ID } = {}) {
 
   if (!sawFrame) return null
   // 中途错误绝不能折成 200 正文：没有正常收尾（finish_reason）就一律按错误上报。
+  // id 和函数名全空的槽位是残缺垃圾（上游发 [null,{function:5}] 这类畸形帧时产生），
+  // 宿主没法调用它；不能拿它冒充「有回答」，否则空回答又变成假 200。
+  const usableTools = [...tools.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([, v]) => v)
+    .filter((v) => v.id || v.function.name)
+
   if (error && !finish) return { error }
-  if (error && !content && !reasoning && reasoningDetails.length === 0 && tools.size === 0) return { error }
+  if (error && !content && !reasoning && reasoningDetails.length === 0 && usableTools.length === 0) return { error }
 
   const message = { role: "assistant", content: content || null }
   if (reasoning) message.reasoning_content = reasoning
   if (reasoningDetails.length) message.reasoning_details = reasoningDetails
-  if (tools.size) message.tool_calls = [...tools.entries()].sort((a, b) => a[0] - b[0]).map(([, v]) => v)
+  if (usableTools.length) message.tool_calls = usableTools
 
   // 上游不规范时 "stop"+tool_calls 会让宿主丢掉工具调用：此时强制 "tool_calls"。
-  let finishOut = finish ?? (tools.size ? "tool_calls" : "stop")
-  if (tools.size && finishOut === "stop") finishOut = "tool_calls"
+  let finishOut = finish ?? (usableTools.length ? "tool_calls" : "stop")
+  if (usableTools.length && finishOut === "stop") finishOut = "tool_calls"
 
   return {
     id: id || "chatcmpl-agentone",

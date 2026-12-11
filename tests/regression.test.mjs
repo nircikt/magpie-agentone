@@ -1126,3 +1126,38 @@ test("多行 data: 错误事件仍能折成真实错误码", async () => {
   const body = await res.json()
   assert.equal(body.error.code, "model_not_found")
 })
+
+// ── 第十九轮：畸形 choices 假 200 / 残缺 tool_call 槽位冒充回答 ──────────
+
+test("200 JSON 畸形 choices 不再 passthrough 成假成功", async () => {
+  for (const text of ['{"choices":5}', '{"choices":"x"}', '{"object":"chat.completion"}']) {
+    const res = await normalizeResponse(new Response(text, { status: 200, headers: { "content-type": "application/json" } }), { stream: false })
+    assert.equal(res.status, 502, text)
+    const body = await res.json()
+    assert.equal(body.error.code, "upstream_error")
+  }
+})
+
+test("非聊天 JSON（/models 列表）不受畸形 choices 检查影响", async () => {
+  const res = await normalizeResponse(json('{"object":"list","data":[{"id":"agent-one-auto"}]}'), { stream: false })
+  assert.equal(res.status, 200)
+})
+
+test("id/函数名全空的 tool_call 槽位不算回答，折 502", async () => {
+  const text =
+    'data: {"choices":[{"index":0,"delta":{"tool_calls":[null,{"function":5}]},"finish_reason":"stop"}]}\n\n' +
+    'data: [DONE]\n\n'
+  const res = await normalizeResponse(sse(text), { stream: false })
+  assert.equal(res.status, 502)
+})
+
+test("合法 tool_call（有 id+name）折叠仍 200 且 finish=tool_calls", async () => {
+  const text =
+    'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{}"}}]},"finish_reason":"stop"}]}\n\n' +
+    'data: [DONE]\n\n'
+  const res = await normalizeResponse(sse(text), { stream: false })
+  assert.equal(res.status, 200)
+  const body = await res.json()
+  assert.equal(body.choices[0].message.tool_calls[0].function.name, "get_weather")
+  assert.equal(body.choices[0].finish_reason, "tool_calls")
+})

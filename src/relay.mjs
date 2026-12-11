@@ -154,7 +154,7 @@ export function messageHasAnswer(message) {
   if (typeof message.content === "string" && message.content.trim()) return true
   if (typeof message.reasoning_content === "string" && message.reasoning_content.trim()) return true
   if (Array.isArray(message.reasoning_details) && message.reasoning_details.length > 0) return true
-  if (Array.isArray(message.tool_calls) && message.tool_calls.length > 0) return true
+  if (Array.isArray(message.tool_calls) && message.tool_calls.some((c) => c && typeof c === "object" && (c.id || c.function?.name))) return true
   return false
 }
 
@@ -417,6 +417,15 @@ export async function normalizeResponse(res, { stream = false, modelFixup = true
       }
       const kind = classifyRejection(502, text, payload)
       return rejectionResponse(kind.kind, 502, kind.said)
+    }
+    if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+      // 畸形 choices（不是数组）或自称 chat.completion 却没有 choices：都不是回答，
+      // 不能 passthrough 成 200 让宿主显示「无回答」还当成功。非聊天 JSON（如 /models
+      // 的 {object:"list"}）不受影响。
+      const claimsChat = payload.object === "chat.completion"
+      if (("choices" in payload && !Array.isArray(payload.choices)) || (claimsChat && !Array.isArray(payload.choices))) {
+        return errorResponse(CODES.UPSTREAM, "上游返回了畸形响应（choices 不是数组或 chat.completion 缺少 choices），没有任何回答", 502, retryAfterHeaders(2))
+      }
     }
     if (payload && Array.isArray(payload.choices)) {
       // 空 choices 不是回答：200 会让宿主显示「无回答」，流式调用还会收到非 SSE 的 JSON 正文。

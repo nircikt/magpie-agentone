@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## 1.0.20
+
+第十九轮自检修复 2 项（模糊测试取证，均有修复前/后数据）：
+
+- **200 JSON 畸形 choices 直接 passthrough 成假成功**：`{"choices":5}`、`{"choices":"x"}`、自称 `chat.completion` 却没有 choices 的 200 响应原样放行，宿主显示「无回答」还当成功。现在折 502 upstream_error；非聊天 JSON（如 /models 的 `{object:"list"}`）不受影响（实测仍 200）。
+- **残缺 tool_call 槽位冒充回答**：上游发 `[null,{"function":5}]` 这类畸形帧时，折叠路径生成 `id/name` 全空的槽位并当成有回答（假 200）。现在折叠只保留 `id || function.name` 的可用槽位，`frameHasAnswer`/`messageHasAnswer` 只认对象形态（流式）/有 id 或函数名（非流式）的调用；合法 tool_call 折叠实测仍 200 + `finish_reason:"tool_calls"`。
+- 质量门加到 **132 个单测 + 72 项静态自查**。
+
 ## 1.0.19
 
 第十八轮自检修复 1 项（两种 manifestation，均有修复前/后数据）：

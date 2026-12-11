@@ -550,11 +550,22 @@ check("流式收尾统一补 [DONE] 并拦空流", () => {
 check("stop+tool_calls 纠正为 tool_calls", () => {
   const sse = read("src/sse.mjs")
   assert(sse.includes('hasToolCalls && finishRaw === "stop" ? "tool_calls"'), "contentToSse 没纠正显式 stop")
-  assert(sse.includes('if (tools.size && finishOut === "stop") finishOut = "tool_calls"'), "sseTextToCompletion 没纠正显式 stop")
+  assert(sse.includes('if (usableTools.length && finishOut === "stop") finishOut = "tool_calls"'), "sseTextToCompletion 没纠正显式 stop")
   assert(sse.includes("fixToolCallFinishLine(line)"), "流式透传路径没纠正显式 stop")
   assert(sse.includes('return line.replace(/"finish_reason"\\s*:\\s*"stop"/'), "纠正不是定点替换，可能破坏上游帧")
   assert(sse.includes("if (!withTools) return line"), "纯文本帧被误改")
   return "合成/折叠/透传三条路径都纠正"
+})
+
+check("畸形 choices / 残缺 tool_call 不冒充回答", () => {
+  const relay = read("src/relay.mjs")
+  const sse = read("src/sse.mjs")
+  assert(relay.includes('("choices" in payload && !Array.isArray(payload.choices))'), "200 JSON 畸形 choices 仍会 passthrough 成假成功")
+  assert(relay.includes('payload.object === "chat.completion"'), "chat.completion 缺 choices 没检查")
+  assert(sse.includes(".filter((v) => v.id || v.function.name)"), "残缺 tool_call 槽位没被过滤")
+  assert(relay.includes("some((c) => c && typeof c === \"object\" && (c.id || c.function?.name))"), "messageHasAnswer 仍把空槽位当回答")
+  assert(sse.includes('delta.tool_calls.some((c) => c && typeof c === "object")'), "frameHasAnswer 仍把空槽位当回答")
+  return "畸形 choices 折 502、残缺槽位不算回答、合法工具调用不受影响"
 })
 
 check("SSE 多行 data 事件按规范拼接", () => {
