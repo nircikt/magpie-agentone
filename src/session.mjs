@@ -20,8 +20,12 @@ export async function verifySession(token, { fetchImpl = globalThis.fetch, origi
   if (res.status === 200 && user && typeof user === "object") {
     return { ok: true, status: 200, reason: "", session, user }
   }
-  if (res.status === 401 || res.status === 403) {
-    return { ok: false, status: res.status, reason: CODES.UNAUTHORIZED, session, user }
+  if (res.status === 401) {
+    return { ok: false, status: 401, reason: CODES.UNAUTHORIZED, session, user }
+  }
+  // 403 不是登录终局：AgentOne 会把风控/内部故障也写成 403，按契约保留登录态。
+  if (res.status === 403) {
+    return { ok: false, status: 403, reason: CODES.PROVIDER_ERROR, session, user }
   }
   if (res.status === 200) {
     return { ok: false, status: 200, reason: CODES.UNAUTHORIZED, session, user }
@@ -34,7 +38,9 @@ export function accountOf({ user, session } = {}) {
   const name = typeof user?.name === "string" ? user.name.trim() : ""
   const uid = typeof user?.id === "string" ? user.id.trim() : ""
   const raw = session?.expiresAt
-  const expires = typeof raw === "number" ? raw : Date.parse(String(raw ?? ""))
+  // 数字时间戳可能是「秒」：当成毫秒会算出 1970 年，凭据立刻被当成过期。
+  const numeric = typeof raw === "number" && Number.isFinite(raw) ? (raw > 0 && raw < 1e12 ? raw * 1000 : raw) : NaN
+  const expires = Number.isFinite(numeric) ? numeric : Date.parse(String(raw ?? ""))
   return {
     accountId: email || name || "",
     uid,

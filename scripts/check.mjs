@@ -278,6 +278,42 @@ check("relay 超时也走兜底", () => {
   return "connectMs / idleMs"
 })
 
+check("403 不判登录失效", () => {
+  const source = read("src/session.mjs")
+  assert(!source.includes("res.status === 401 || res.status === 403"), "403 仍被当成登录终局")
+  assert(/res\.status === 403[\s\S]{0,120}CODES\.PROVIDER_ERROR/.test(source), "403 未按可重试处理")
+  const index = read("index.mjs")
+  assert(index.includes("token 未失效"), "粘贴登录遇 403 仍报 token 已失效")
+  return "401 expired / 403 kept"
+})
+
+check("expiresAt 秒级时间戳归一", () => {
+  const source = read("src/session.mjs")
+  assert(source.includes("raw < 1e12 ? raw * 1000"), "epoch 秒被当毫秒会算出 1970 年")
+  return "秒 → 毫秒"
+})
+
+check("子进程超时兜底", () => {
+  const source = read("src/local.mjs")
+  assert(source.includes("finiteTimeout(timeout, RUN_TIMEOUT_MS)"), "Math.max(1000, NaN) 仍是 NaN")
+  assert(!source.includes("Math.max(1_000, timeout)"), "旧写法仍在")
+  return "finiteTimeout"
+})
+
+check("响应体读中断报网络错误", () => {
+  const source = read("src/relay.mjs")
+  assert((source.match(/readFailed/g) ?? []).length >= 6, "读失败仍被当成空响应")
+  assert(source.includes("上游响应体读到一半连接中断"), "非流式读失败未分类")
+  assert(source.includes("上游事件流读到一半连接中断"), "SSE 折叠读失败未分类")
+  return "504 network_error ×2"
+})
+
+check("usage 缓存按写入序淘汰", () => {
+  const source = read("src/usage.mjs")
+  assert(/remember[\s\S]{0,260}cache\.delete\(token\)/.test(source), "Map.set 不挪位置，最热令牌会被赶走")
+  return "delete + set"
+})
+
 check("usage 缓存与 inflight 去重", () => {
   const source = read("src/usage.mjs")
   assert(source.includes("USAGE_CACHE_MS") && source.includes("USAGE_CACHE_FAIL_MS"), "缺 TTL 分档")

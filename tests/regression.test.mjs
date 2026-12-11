@@ -5,8 +5,9 @@ import { CODES, deviceTokenError, retryAfterHeaders, retryAfterOf, retryAfterSec
 import { classifyRejection, createRelay, normalizeResponse } from "../src/relay.mjs"
 import { isPayloadLine, sseTextToCompletion, sseStreamWithModelFixup } from "../src/sse.mjs"
 import { normalizeSecret, tokenOf } from "../src/token.mjs"
-import { renewalRecord, verifySession } from "../src/session.mjs"
+import { renewalRecord, verifySession, accountOf } from "../src/session.mjs"
 import { waitForDeviceToken } from "../src/device.mjs"
+import { defaultRun } from "../src/local.mjs"
 import { createUsageReader, num, usageFromCustomer } from "../src/usage.mjs"
 import { finiteTimeout } from "../src/http.mjs"
 import { DEVICE_CODE_TIMEOUT_MS, REFRESH_BUDGET_MS, REFRESH_VERIFY_TIMEOUT_MS } from "../src/constants.mjs"
@@ -378,4 +379,73 @@ test("relay 的超时数值兜底（NaN 不再变 1ms）", async () => {
   const relay=createRelay({token:TOKEN,connectTimeoutMs:NaN,fetchImpl:async()=>new Response("{}",{status:200,headers:{"content-type":"application/json"}})})
   const res=await relay(CHAT,{method:"POST",body:chatBody})
   assert.equal(res.status,200)
+})
+
+const brokenBody=()=>new ReadableStream({start(c){c.enqueue(new TextEncoder().encode('{"choices":[{"message":{"content":"半'));c.error(new Error("socket hang up"))}})
+
+test("/get-session 回 403 不判登录失效", async () => {
+  const fetchImpl=async()=>new Response(JSON.stringify({error:{message:"provider_error: internal"}}),{status:403,headers:{"content-type":"application/json"}})
+  const out=await verifySession(TOKEN,{fetchImpl})
+  assert.equal(out.ok,false)
+  assert.equal(out.reason,CODES.PROVIDER_ERROR)
+  const plugin=await AgentOneProviderPlugin({},{fetch:fetchImpl})
+  const res=await plugin._internal.completeLogin(TOKEN)
+  assert.equal(res.type,"failed")
+  assert.ok(!res.error.includes("已经失效"),res.error)
+  assert.ok(res.error.includes("403"))
+})
+
+test("401 仍然判登录失效", async () => {
+  const fetchImpl=async()=>new Response("{}",{status:401,headers:{"content-type":"application/json"}})
+  const out=await verifySession(TOKEN,{fetchImpl})
+  assert.equal(out.reason,CODES.UNAUTHORIZED)
+})
+
+test("expiresAt 是 epoch 秒时不当毫秒", () => {
+  const who=accountOf({user:{id:"u1",email:"a@b.c"},session:{expiresAt:1796997170}})
+  assert.equal(who.expires,1796997170000)
+  assert.ok(new Date(who.expires).getUTCFullYear()>=2026)
+  const ms=accountOf({user:{id:"u1"},session:{expiresAt:1796997170000}})
+  assert.equal(ms.expires,1796997170000)
+  const iso=accountOf({user:{id:"u1"},session:{expiresAt:"2026-12-11T13:52:50.000Z"}})
+  assert.equal(iso.expires,Date.parse("2026-12-11T13:52:50.000Z"))
+})
+
+test("子进程超时兜底（NaN 不再 1ms 杀进程）", async () => {
+  const res=await defaultRun(process.execPath,["-e","console.log('ok')"],{timeout:NaN})
+  assert.equal(res.code,0)
+  assert.equal(res.stdout.trim(),"ok")
+})
+
+test("非流式响应体读中断报 504 网络错误", async () => {
+  const res=new Response(brokenBody(),{status:200,headers:{"content-type":"application/json"}})
+  const out=await normalizeResponse(res,{stream:false})
+  assert.equal(out.status,504)
+  assert.equal((await out.json()).error.code,CODES.NETWORK)
+})
+
+test("SSE 折非流式时读中断也报 504", async () => {
+  const res=new Response(brokenBody(),{status:200,headers:{"content-type":"text/event-stream"}})
+  const out=await normalizeResponse(res,{stream:false})
+  assert.equal(out.status,504)
+  assert.equal((await out.json()).error.code,CODES.NETWORK)
+})
+
+test("usage 缓存按写入时间淘汰，不赶走最热令牌", async () => {
+  let virtual=0
+  const calls=[]
+  const fetchImpl=async(url,init)=>{
+    calls.push(String(init.headers.authorization).slice(7,9))
+    return new Response(JSON.stringify({active_subscriptions:[],active_meters:[{consumed_units:1,credited_units:100}]}),{status:200,headers:{"content-type":"application/json"}})
+  }
+  const read=createUsageReader({fetchImpl,now:()=>virtual,ttlSuccess:1000,maxEntries:2})
+  const A="A".repeat(32),B="B".repeat(32),C="C".repeat(32)
+  await read(A); await read(B)
+  virtual=1500
+  await read(A)
+  await read(C)
+  const before=calls.length
+  await read(A)
+  assert.equal(calls.length,before,"最热的令牌被误淘汰")
+  assert.deepEqual(calls,["AA","BB","AA","CC"])
 })

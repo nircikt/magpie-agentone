@@ -133,6 +133,8 @@ export function createUsageReader({
   const inflight = new Map()
 
   const remember = (token, result, ok) => {
+    // Map.set 不会挪动已有键的位置：先删再写，插入序才等于写入序，淘汰才不会赶走最热的令牌。
+    cache.delete(token)
     cache.set(token, { at: now(), ttl: ok ? ttlSuccess : ttlFailure, result })
     // 令牌轮换后旧条目不能无限堆积：按写入时间淘汰最老的。
     while (cache.size > maxEntries) {

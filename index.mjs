@@ -69,6 +69,9 @@ export const AgentOneProviderPlugin = async (_context = {}, options = {}) => {
       if (session.reason === CODES.UNAUTHORIZED) {
         throw new AgentOneError(CODES.UNAUTHORIZED, "这个 token 已经失效：请在 AgentOne 里重新登录一次")
       }
+      if (session.status === 403) {
+        throw new AgentOneError(CODES.PROVIDER_ERROR, "AgentOne 暂时拒绝校验（HTTP 403），token 未失效：请稍后重试")
+      }
       throw new AgentOneError(CODES.UPSTREAM, `校验 token 失败：HTTP ${session.status}`)
     }
     return successRecord(token, session.session, session.user)

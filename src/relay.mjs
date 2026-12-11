@@ -269,11 +269,13 @@ export async function normalizeResponse(res, { stream = false, modelFixup = true
     }
     // 调用方要的是非流式：把 SSE 聚合成一个 chat.completion，别让 SDK 去解析事件流。
     let text = ""
+    let readFailed = false
     try {
       text = await res.text()
     } catch {
-      text = ""
+      readFailed = true
     }
+    if (readFailed) return errorResponse(CODES.NETWORK, "上游事件流读到一半连接中断", 504, retryAfterHeaders(2))
     const folded = sseTextToCompletion(text)
     if (folded && !folded.error) return jsonResponse(rewriteModelInPayload(folded, modelFixup), 200)
     const payload = folded?.error ? folded : parseJson(text)
@@ -288,11 +290,14 @@ export async function normalizeResponse(res, { stream = false, modelFixup = true
   if (/^(image|audio|video)\//i.test(contentType) || /octet-stream/i.test(contentType)) return res
 
   let text = ""
+  let readFailed = false
   try {
     text = await res.text()
   } catch {
-    text = ""
+    readFailed = true
   }
+  // 读失败不是「上游给了空响应」：那是连接中断，按可重试的网络错误上报。
+  if (readFailed) return errorResponse(CODES.NETWORK, "上游响应体读到一半连接中断", 504, retryAfterHeaders(2))
   let payload = parseJson(text)
   // 非 200 的事件流：错误也装在 SSE 帧里，不折出来就会按上游原文分类（额度耗尽被当限流无限重试）。
   if (isSse && !payload) {

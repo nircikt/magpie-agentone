@@ -3,6 +3,7 @@ import path from "node:path"
 import { readFile } from "node:fs/promises"
 
 import { normalizeSecret, looksLikeToken } from "./token.mjs"
+import { finiteTimeout } from "./http.mjs"
 
 export const SECRET_SERVICES = ["dev.agent-one", "com.agentone.app"]
 export const SECRET_KEYS = ["agent-one-web-auth-token", "AGENT_ONE_API_KEY"]
@@ -37,12 +38,13 @@ export function defaultRun(file, args = [], { env = process.env, timeout = RUN_T
           clearTimeout(timer)
           resolve({ code: typeof code === "number" ? code : -1, stdout, stderr, ...(missing ? { missing: true } : {}) })
         }
+        // Math.max(1000, NaN) 还是 NaN，setTimeout 会当成 1ms 立刻杀掉子进程。
         const timer = setTimeout(() => {
           try {
             child.kill()
           } catch {}
           finish(-2)
-        }, Math.max(1_000, timeout))
+        }, finiteTimeout(timeout, RUN_TIMEOUT_MS))
         child.stdout?.setEncoding?.("utf8")
         child.stderr?.setEncoding?.("utf8")
         child.stdout?.on("data", (chunk) => {
