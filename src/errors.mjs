@@ -88,6 +88,15 @@ export function errorText(error) {
 }
 
 export function deviceTokenError(payload) {
-  const code = typeof payload?.error === "string" ? payload.error : ""
-  return code.trim()
+  const err = payload?.error
+  if (typeof err === "string") return err.trim()
+  // 对象形 OAuth 错误（{error:{code:"expired_token"}}）也要认，否则会一直轮询到设备码过期。
+  if (err && typeof err === "object") {
+    for (const key of ["code", "error", "type"]) {
+      const text = err[key]
+      if (typeof text === "string" && text.trim()) return text.trim()
+    }
+  }
+  const top = payload?.code ?? payload?.error_code
+  return typeof top === "string" ? top.trim() : ""
 }

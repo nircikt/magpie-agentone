@@ -158,15 +158,17 @@ export function sseTextToCompletion(text, { model = MODEL_ID } = {}) {
   let usage = null
   let error = null
   const tools = new Map()
+  let lastToolIndex = 0
   let sawFrame = false
 
   for (const line of String(text ?? "").split(/\r?\n/)) {
     const frame = parseFrame(line)
     if (!frame) continue
     sawFrame = true
-    if (frame.error && !Array.isArray(frame.choices)) {
+    // 错误帧也可能带 choices: []（空数组仍是数组）：不能因此把错误丢掉。
+    if (frame.error) {
       error = frame.error
-      continue
+      if (!Array.isArray(frame.choices) || frame.choices.length === 0) continue
     }
     id ||= String(frame.id ?? "")
     created ||= Number(frame.created) || 0
@@ -179,7 +181,9 @@ export function sseTextToCompletion(text, { model = MODEL_ID } = {}) {
     if (choice.finish_reason) finish = choice.finish_reason
     if (Array.isArray(delta.tool_calls)) {
       for (const call of delta.tool_calls) {
-        const index = Number.isInteger(call?.index) ? call.index : tools.size
+        // 厂商省略 index 的续片必须并进上一个槽位，否则每片都新建一个残缺 tool_call。
+        const index = Number.isInteger(call?.index) ? call.index : lastToolIndex
+        lastToolIndex = index
         const slot = tools.get(index) ?? { id: "", type: "function", function: { name: "", arguments: "" } }
         if (call?.id) slot.id = call.id
         if (call?.type) slot.type = call.type

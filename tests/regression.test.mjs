@@ -1,11 +1,12 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { readFileSync } from "node:fs"
-import { CODES, retryAfterHeaders, retryAfterOf, retryAfterSeconds } from "../src/errors.mjs"
+import { CODES, deviceTokenError, retryAfterHeaders, retryAfterOf, retryAfterSeconds } from "../src/errors.mjs"
 import { classifyRejection, createRelay, normalizeResponse } from "../src/relay.mjs"
 import { isPayloadLine, sseTextToCompletion, sseStreamWithModelFixup } from "../src/sse.mjs"
 import { normalizeSecret, tokenOf } from "../src/token.mjs"
-import { renewalRecord } from "../src/session.mjs"
+import { renewalRecord, verifySession } from "../src/session.mjs"
+import { waitForDeviceToken } from "../src/device.mjs"
 import { createUsageReader, num, usageFromCustomer } from "../src/usage.mjs"
 import { finiteTimeout } from "../src/http.mjs"
 import { DEVICE_CODE_TIMEOUT_MS, REFRESH_BUDGET_MS, REFRESH_VERIFY_TIMEOUT_MS } from "../src/constants.mjs"
@@ -313,4 +314,68 @@ test("combineSignals 无 AbortSignal.any 时仍传导超时", async () => {
   } finally {
     AbortSignal.any=any
   }
+})
+
+test("带 choices:[] 的错误帧不许折成 200 空回复", () => {
+  const text=frame({id:"x",choices:[],error:{message:"余额不足，请充值",code:"credits_exhausted"}})+"data: [DONE]\n\n"
+  assert.deepEqual(sseTextToCompletion(text),{error:{message:"余额不足，请充值",code:"credits_exhausted"}})
+})
+
+test("省略 index 的工具调用续片并进同一个槽位", () => {
+  const text=
+    frame({choices:[{index:0,delta:{tool_calls:[{id:"call_1",type:"function",function:{name:"get_weather",arguments:'{"ci'}}]}}]})+
+    frame({choices:[{index:0,delta:{tool_calls:[{function:{arguments:'ty":"SZ"}'}}]}}]})+
+    frame({choices:[{index:0,delta:{},finish_reason:"tool_calls"}]})
+  const out=sseTextToCompletion(text)
+  assert.equal(out.choices[0].message.tool_calls.length,1)
+  assert.equal(out.choices[0].message.tool_calls[0].function.arguments,'{"city":"SZ"}')
+  assert.equal(out.choices[0].finish_reason,"tool_calls")
+})
+
+test("响应体读失败按网络错误，不判登录失效", async () => {
+  const fetchImpl=async()=>{
+    const body=new ReadableStream({start(c){c.enqueue(new TextEncoder().encode('{"user":{"id"'));c.error(new Error("socket hang up"))}})
+    return new Response(body,{status:200,headers:{"content-type":"application/json"}})
+  }
+  await assert.rejects(()=>verifySession(TOKEN,{fetchImpl}),(error)=>error.code==="network_error")
+})
+
+test("对象形 OAuth 错误码也认", () => {
+  assert.equal(deviceTokenError({error:"expired_token"}),"expired_token")
+  assert.equal(deviceTokenError({error:{code:"expired_token"}}),"expired_token")
+  assert.equal(deviceTokenError({error:{error:"access_denied"}}),"access_denied")
+  assert.equal(deviceTokenError({code:"slow_down"}),"slow_down")
+  assert.equal(deviceTokenError({}), "")
+})
+
+async function pollCount(response,{maxTransient=6}={}) {
+  let calls=0
+  let virtual=0
+  try {
+    await waitForDeviceToken({deviceCode:"dev",interval:5,expiresIn:1800,maxTransient,
+      fetchImpl:async()=>{calls+=1;return response()},
+      sleep:async(ms)=>{virtual+=ms},now:()=>virtual})
+    return {calls,virtual,code:"returned"}
+  } catch(error) {
+    return {calls,virtual,code:error.code}
+  }
+}
+
+test("对象形 expired_token 立刻失败，不轮询到 TTL", async () => {
+  const out=await pollCount(()=>new Response(JSON.stringify({error:{code:"expired_token"}}),{status:400,headers:{"content-type":"application/json"}}))
+  assert.equal(out.code,"device_code_expired")
+  assert.equal(out.calls,1)
+})
+
+test("无可识别错误码的 4xx 计数后放弃，不空转 30 分钟", async () => {
+  const out=await pollCount(()=>new Response("",{status:404}))
+  assert.equal(out.code,"upstream_error")
+  assert.equal(out.calls,7)
+  assert.ok(out.virtual<60_000)
+})
+
+test("relay 的超时数值兜底（NaN 不再变 1ms）", async () => {
+  const relay=createRelay({token:TOKEN,connectTimeoutMs:NaN,fetchImpl:async()=>new Response("{}",{status:200,headers:{"content-type":"application/json"}})})
+  const res=await relay(CHAT,{method:"POST",body:chatBody})
+  assert.equal(res.status,200)
 })

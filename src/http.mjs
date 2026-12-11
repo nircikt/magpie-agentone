@@ -75,6 +75,10 @@ async function once(url, { method, body, token, headers, timeout, fetchImpl, sig
       signal: controller.signal,
     })
     text = await safeText(res)
+    if (text === null) {
+      // 响应体读失败（连接中断）不能当成「200 + 空体」：那会让校验把账号误判成登录失效。
+      throw new AgentOneError(CODES.NETWORK, `请求 ${shortUrl(url)} 的响应体读取失败`)
+    }
   } catch (error) {
     if (signal?.aborted) throw error
     if (timedOut) {
@@ -101,7 +105,7 @@ async function safeText(res) {
   try {
     return await res.text()
   } catch {
-    return ""
+    return null
   }
 }
 

@@ -238,6 +238,46 @@ check("Windows 凭据用注入 env", () => {
   return "baseEnv ?? process.env"
 })
 
+check("错误帧带空 choices 也不丢", () => {
+  const source = read("src/sse.mjs")
+  assert(source.includes("if (frame.error) {"), "错误帧带 choices:[] 会被折成 200 空回复")
+  assert(!source.includes("if (frame.error && !Array.isArray(frame.choices))"), "旧的漏判守卫仍在")
+  return "先收 error 再看 choices"
+})
+
+check("工具调用续片并进上一槽位", () => {
+  const source = read("src/sse.mjs")
+  assert(source.includes("lastToolIndex"), "省略 index 的续片会新建残缺 tool_call")
+  assert(!source.includes(": tools.size"), "仍用 tools.size 当缺省 index")
+  return "lastToolIndex"
+})
+
+check("响应体读失败按网络错误", () => {
+  const source = read("src/http.mjs")
+  assert(source.includes("if (text === null)"), "读失败被当成 200 空体，会把账号误判失效")
+  assert(/async function safeText[\s\S]*?return null/.test(source), "safeText 仍把失败吞成空串")
+  return "safeText → null → network_error"
+})
+
+check("OAuth 错误码认对象形", () => {
+  const source = read("src/errors.mjs")
+  assert(/deviceTokenError[\s\S]*?typeof err === "object"/.test(source), "对象形 expired_token 会轮询到 TTL")
+  return "error.code / error.error / code"
+})
+
+check("4xx 无码也计瞬时失败", () => {
+  const source = read("src/device.mjs")
+  assert(source.includes('res.status >= 400 && code !== "authorization_pending"'), "404/401 空体会空转到设备码过期")
+  return "transient 计数覆盖 4xx"
+})
+
+check("relay 超时也走兜底", () => {
+  const source = read("src/relay.mjs")
+  assert(source.includes("finiteTimeout(connectTimeoutMs, CONNECT_TIMEOUT_MS)"), "NaN 超时会被 setTimeout 当 1ms")
+  assert(source.includes("}, connectMs)"), "定时器仍用未兜底的原值")
+  return "connectMs / idleMs"
+})
+
 check("usage 缓存与 inflight 去重", () => {
   const source = read("src/usage.mjs")
   assert(source.includes("USAGE_CACHE_MS") && source.includes("USAGE_CACHE_FAIL_MS"), "缺 TTL 分档")

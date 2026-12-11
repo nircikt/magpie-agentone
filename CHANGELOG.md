@@ -1,5 +1,18 @@
 # CHANGELOG
 
+## 1.0.4
+
+第四轮全面自检（这次挖设备码轮询、HTTP 响应体读取、SSE 折叠的边界形状），再修 6 项，每条先复现再修：
+
+- **带 `choices: []` 的错误帧被折成 200 空回复**：`frame.error && !Array.isArray(frame.choices)` 里空数组仍是数组，于是「余额不足」这类错误被丢掉，调用方拿到 `content:null / finish_reason:"stop"` 的成功响应。现在先收 error 再看 choices。复现→修复：200 空 completion → `{error:{code:"credits_exhausted"}}`。
+- **省略 `index` 的工具调用续片被拆成多个残缺调用**：缺省 index 用 `tools.size`，每片新建槽位，`{"ci` 与 `ty":"SZ"}` 成了两个 tool_call，工具必然执行失败。现在并进上一个槽位。复现→修复：2 个残缺调用 → 1 个 `{"city":"SZ"}`。
+- **响应体读失败被当「200 + 空体」**：`safeText` 把 `res.text()` 的异常吞成空串，`/get-session` 连接中断时 `verifySession` 返回 `unauthorized`，**账号被误标登录失效**。现在读失败按 `network_error` 抛出（GET 还会重试一次）。复现→修复：`{ok:false,status:200,reason:"unauthorized"}` → 抛 `network_error`。
+- **对象形 OAuth 错误码不认**：`{error:{code:"expired_token"}}` 被 `deviceTokenError` 判成空，于是一直轮询到设备码 TTL。现在认 `error.code / error.error / error.type / code`。复现→修复：**361 次轮询 / 1800 秒** → **1 次 / 0 秒**。
+- **无可识别错误码的 4xx 不计瞬时失败**：404/401 空体既不抛错也不计数，同样空转到 TTL。现在计入 transient，超过上限报上游错误。复现→修复：**361 次 / 1800 秒** → **7 次 / 30 秒**。
+- **relay 自己的超时没走兜底**：`connectTimeoutMs: NaN` 被 `setTimeout` 当成 1ms（Node 报 TimeoutNaNWarning），请求刚发出就自杀。现在 connect/idle 都过 `finiteTimeout`，`idleTimeoutMs: 0` 仍表示关闭看门狗。
+
+质量门：**60 个单测 + 41 项静态自查全绿**。
+
 ## 1.0.3
 
 第三轮全面自检（重点转向前三轮没深挖的 `local.mjs` / `token.mjs` / 请求体与 refresh 时序），再修 7 项，每条都先复现再修：

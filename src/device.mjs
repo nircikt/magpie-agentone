@@ -97,6 +97,13 @@ export async function waitForDeviceToken({
         if (transient > maxTransient) {
           throw new AgentOneError(CODES.UPSTREAM, `换 token 连续失败：HTTP ${res.status}`)
         }
+      } else if (res.status >= 400 && code !== "authorization_pending" && code !== "slow_down") {
+        // 404/401 之类没有可识别 OAuth 码的失败也要计数，否则空转轮询到设备码 TTL（实测 361 次 / 30 分钟）。
+        transient += 1
+        if (transient > maxTransient) {
+          const detail = upstreamMessage(payload, res.text)
+          throw new AgentOneError(CODES.UPSTREAM, `换 token 连续失败：HTTP ${res.status}${detail ? ` · ${detail}` : ""}`)
+        }
       }
     }
 

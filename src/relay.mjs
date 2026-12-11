@@ -2,6 +2,7 @@ import { CODES, errorResponse, errorText, retryAfterHeaders, retryAfterOf, upstr
 import { CONNECT_TIMEOUT_MS, MODEL_ID, SSE_IDLE_TIMEOUT_MS } from "./constants.mjs"
 import { stripProviderPrefix } from "./model.mjs"
 import { contentToSse, sseStreamWithModelFixup, sseTextToCompletion } from "./sse.mjs"
+import { finiteTimeout } from "./http.mjs"
 
 const CHAT_RE = /\/chat\/completions\/?$/
 const MODEL_UNAVAILABLE_RE = /model unavailable|model not found|unknown model|unsupported model/i
@@ -153,6 +154,9 @@ export function createRelay({
   idleTimeoutMs = SSE_IDLE_TIMEOUT_MS,
   connectTimeoutMs = CONNECT_TIMEOUT_MS,
 } = {}) {
+  // NaN/null 的超时会被 setTimeout 当成 1ms，请求刚发出就自杀：这里统一兜底。
+  const connectMs = finiteTimeout(connectTimeoutMs, CONNECT_TIMEOUT_MS)
+  const idleMs = idleTimeoutMs === 0 ? 0 : finiteTimeout(idleTimeoutMs, SSE_IDLE_TIMEOUT_MS)
   const relay = async (input, init = {}) => {
     const url = urlOf(input)
     const request = requestOf(input)
@@ -194,7 +198,7 @@ export function createRelay({
     const timer = setTimeout(() => {
       timedOut = true
       controller.abort(new Error("connect timeout"))
-    }, connectTimeoutMs)
+    }, connectMs)
     const combined = combineSignals(signal, controller.signal)
 
     let res
@@ -212,7 +216,7 @@ export function createRelay({
       if (timedOut) {
         return errorResponse(
           CODES.TIMEOUT,
-          `AgentOne ${Math.round(connectTimeoutMs / 1000)} 秒没有回应（连接/首字节超时）`,
+          `AgentOne ${Math.round(connectMs / 1000)} 秒没有回应（连接/首字节超时）`,
           504,
           retryAfterHeaders(3)
         )
@@ -223,7 +227,7 @@ export function createRelay({
       clearTimeout(timer)
     }
 
-    return normalizeResponse(res, { stream, modelFixup, idleTimeoutMs })
+    return normalizeResponse(res, { stream, modelFixup, idleTimeoutMs: idleMs })
   }
 
   return relay

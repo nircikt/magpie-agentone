@@ -1,6 +1,6 @@
 {
   "name": "@nircikt/magpie-agentone",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "magpie provider for AgentOne (agent-one.dev): device-code browser login, import of the desktop app's keyring token, one auto-routing model, credits card, hardened relay for the OpenAI-compatible gateway.",
   "type": "module",
   "main": "./index.mjs",
