@@ -1,5 +1,16 @@
 # CHANGELOG
 
+## 1.0.10
+
+第十轮全面自检（模型名归一、额度周期时间解析），修 2 项：
+
+- **provider 前缀大小写敏感，合法请求被判「模型不存在」**：GUI 里 provider 显示名是 `AgentOne`，而 `stripProviderPrefix` 只认小写 `agentone/`。用户或上游写成 `AgentOne/agent-one-auto`、`AGENTONE/agent-one-auto` 时，relay 直接回 **404 model_not_found**，一次本该正常的对话被打死。现在前缀与模型 id 都按小写比较（真正不同的模型仍然 404）。复现→修复：`AgentOne/agent-one-auto` `404` → `200`；`AGENTONE/agent-one-auto` `404` → `200`；`AgentOne.Agent-One-Auto` `404` → `200`；`agentone/gpt-4o` 仍是 `404`。
+- **额度周期结束时间是 epoch 时「下次重置」整个消失**：`usage.mjs` 的 `isoOr` 只走 `Date.parse`，`current_period_end` 是数字或数字字符串（`1797220264212` / `1797220264`）时一律解析失败，额度卡片的 `until` 与 `windows[].resetsAt` 全部为空 —— 用户看不到额度什么时候恢复。这与 1.0.9 修的 `expiresAt` 是同一类问题的第二处。现在数字/数字串按毫秒与秒归一，ISO 串行为不变。复现→修复：`until:null, resetsAt:null` → `2026-12-14T03:51:04.212Z`（毫秒）、`2026-12-14T03:51:04.000Z`（秒）。
+
+另外复核了 `relay.mjs` 的错误分类：实测抓到的未知模型 400 原文（"Model unavailable. Switch to …"）**已经**正确归一为 404 model_not_found，无需改动。
+
+质量门：**95 个单测 + 65 项静态自查全绿**。
+
 ## 1.0.9
 
 第九轮全面自检（这次挖本机凭据搜索的时间预算、取消后的缓存副作用、到期时间的解析），再修 3 项：

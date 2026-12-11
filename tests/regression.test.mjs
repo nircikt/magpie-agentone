@@ -726,3 +726,36 @@ test("expiresAt 是字符串时间戳也要认（毫秒/秒）", () => {
   const bad=accountOf({user:{id:"u"},session:{expiresAt:"not-a-date"}})
   assert.equal(bad.expires,undefined)
 })
+
+// ── 第十轮：模型名大小写 / 额度周期 epoch ──────────────────────────────
+
+test("provider 前缀与模型 id 的大小写变体不该被判成模型不存在", async () => {
+  for (const model of ["agentone/agent-one-auto","AgentOne/agent-one-auto","AGENTONE/agent-one-auto","AgentOne.Agent-One-Auto"]) {
+    const relay=createRelay({fetchImpl:async()=>new Response(JSON.stringify({id:"x",choices:[{index:0,message:{role:"assistant",content:"ok"},finish_reason:"stop"}]}),{status:200,headers:{"content-type":"application/json"}}),token:"t".repeat(32)})
+    const res=await relay("https://www.agent-one.dev/api/openai-compat/v1/chat/completions",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({model,messages:[{role:"user",content:"hi"}]})})
+    assert.equal(res.status,200,model)
+  }
+})
+
+test("真正不同的模型仍然拒绝", async () => {
+  const relay=createRelay({fetchImpl:async()=>new Response("{}",{status:200}),token:"t".repeat(32)})
+  const res=await relay("https://www.agent-one.dev/api/openai-compat/v1/chat/completions",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({model:"agentone/gpt-4o",messages:[{role:"user",content:"hi"}]})})
+  assert.equal(res.status,404)
+  assert.equal((await res.json()).error.code,CODES.MODEL_NOT_FOUND)
+})
+
+test("额度周期结束时间是 epoch 也要给出重置时间", () => {
+  const meters=[{credited_units:100,consumed_units:8.5}]
+  for (const end of [1797220264212,"1797220264212"]) {
+    const out=usageFromCustomer({active_subscriptions:[{status:"active",amount:0,current_period_end:end}],active_meters:meters})
+    assert.equal(out.until,"2026-12-14T03:51:04.212Z")
+    assert.equal(out.windows[0].resetsAt,"2026-12-14T03:51:04.212Z")
+  }
+  const sec=usageFromCustomer({active_subscriptions:[{status:"active",amount:0,current_period_end:1797220264}],active_meters:meters})
+  assert.equal(sec.until,"2026-12-14T03:51:04.000Z")
+  const iso=usageFromCustomer({active_subscriptions:[{status:"active",amount:0,current_period_end:"2026-12-14T03:51:04.212Z"}],active_meters:meters})
+  assert.equal(iso.until,"2026-12-14T03:51:04.212Z")
+  const none=usageFromCustomer({active_subscriptions:[{status:"active",amount:0}],active_meters:meters})
+  assert.equal(none.until,undefined)
+  assert.equal(none.windows[0].resetsAt,undefined)
+})

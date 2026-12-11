@@ -14,6 +14,13 @@ export function num(value) {
 }
 
 function isoOr(value) {
+  // 周期结束时间可能是 ISO 串，也可能是 epoch（数字或数字字符串）：
+  // 只走 Date.parse 会把 epoch 判成非法，额度卡片的「下次重置」整个消失。
+  const asNumber = typeof value === "number" ? value : typeof value === "string" && /^\d+(?:\.\d+)?$/.test(value.trim()) ? Number(value.trim()) : NaN
+  if (Number.isFinite(asNumber) && asNumber > 0) {
+    const ms = asNumber < 1e12 ? asNumber * 1000 : asNumber
+    return new Date(ms).toISOString()
+  }
   const text = String(value ?? "").trim()
   if (!text) return undefined
   const ms = Date.parse(text)

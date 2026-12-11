@@ -492,6 +492,22 @@ check("expiresAt 的数字字符串也要认", () => {
   return "字符串毫秒/秒 + ISO"
 })
 
+check("模型名大小写变体归一", () => {
+  const model = read("src/model.mjs")
+  assert(model.includes("const lower = raw.toLowerCase()"), "provider 前缀仍大小写敏感")
+  assert(model.includes("lower.startsWith(prefix)"), "前缀比较没用小写")
+  const relay = read("src/relay.mjs")
+  assert(relay.includes("wanted.toLowerCase() !== MODEL_ID.toLowerCase()"), "模型 id 仍大小写敏感")
+  return "前缀 + id 都按小写比"
+})
+
+check("额度周期 epoch 也要出重置时间", () => {
+  const source = read("src/usage.mjs")
+  assert(source.includes("asNumber < 1e12 ? asNumber * 1000 : asNumber"), "epoch 秒/毫秒没区分")
+  assert(/isoOr[\s\S]{0,400}Number\.isFinite\(asNumber\)/.test(source), "isoOr 没认数字时间戳")
+  return "数字/数字串/ISO 三形态"
+})
+
 let passed = 0
 for (const item of checks) {
   console.log(`${item.ok ? "✔" : "✖"} ${item.name} —— ${item.detail}`)

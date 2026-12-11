@@ -56,8 +56,11 @@ export function modelsForConfig() {
 
 export function stripProviderPrefix(model) {
   const raw = String(model ?? "").trim()
+  // GUI 里 provider 显示名是「AgentOne」，用户/上游写出来的前缀大小写不一：
+  // 大小写敏感会把合法请求判成「模型不存在」直接 404。
+  const lower = raw.toLowerCase()
   for (const prefix of [`${PROVIDER}/`, `${PROVIDER}.`]) {
-    if (raw.startsWith(prefix)) return raw.slice(prefix.length)
+    if (lower.startsWith(prefix)) return raw.slice(prefix.length)
   }
   return raw
 }

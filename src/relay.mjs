@@ -169,7 +169,8 @@ function rejectionResponse(kind, status, said, { retryAfter } = {}) {
 export function normalizeModel(payload) {
   if (!payload || typeof payload !== "object") return { ok: true, payload }
   const wanted = stripProviderPrefix(payload.model)
-  if (wanted && wanted !== MODEL_ID) {
+  // 只有一个模型，id 的大小写变体（Agent-One-Auto）不该被当成别的模型拒绝。
+  if (wanted && wanted.toLowerCase() !== MODEL_ID.toLowerCase()) {
     return {
       ok: false,
       message: `AgentOne 只有一个模型 ${MODEL_ID}（收到 ${wanted}）：它在服务端自动路由到上游模型`,
