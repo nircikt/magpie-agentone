@@ -838,6 +838,20 @@ test("SSE 折回空正文也折 502", async () => {
   assert.equal(res2.status,200)
 })
 
+test("out-of-range quota timestamps preserve valid quota", async () => {
+  for (const end of [1e20, "99999999999999999999", Number.MAX_VALUE]) {
+    const state = { active_subscriptions: [{ status: "active", current_period_end: end }], active_meters: [{ consumed_units: 5, credited_units: 100 }] }
+    const value = usageFromCustomer(state)
+    assert.equal(value.windows[0].used, 5)
+    assert.equal(value.until, undefined)
+    assert.equal(value.windows[0].resetsAt, undefined)
+    const reader = createUsageReader({ fetchImpl: async () => json(state) })
+    const result = await reader("token")
+    assert.equal(result.error, undefined)
+    assert.equal(result.windows[0].used, 5)
+  }
+})
+
 // ── 第十三轮：上游 "stop"+tool_calls 必须纠正为 "tool_calls" ────────────
 
 test("contentToSse：上游显式 stop 但带 tool_calls 时纠正为 tool_calls", () => {

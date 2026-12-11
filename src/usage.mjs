@@ -19,7 +19,8 @@ function isoOr(value) {
   const asNumber = typeof value === "number" ? value : typeof value === "string" && /^\d+(?:\.\d+)?$/.test(value.trim()) ? Number(value.trim()) : NaN
   if (Number.isFinite(asNumber) && asNumber > 0) {
     const ms = asNumber < 1e12 ? asNumber * 1000 : asNumber
-    return new Date(ms).toISOString()
+    const date = new Date(ms)
+    return Number.isFinite(date.getTime()) ? date.toISOString() : undefined
   }
   const text = String(value ?? "").trim()
   if (!text) return undefined

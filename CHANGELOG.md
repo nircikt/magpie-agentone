@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## 1.0.14
+
+- 修复额度周期日期越界导致整个额度读取失败：有限数字并不保证处于 JavaScript Date 的有效范围。`current_period_end: 1e20` 或超大数字字符串原先使 `toISOString()` 抛 `RangeError: Invalid time value`。现在仅省略无效的 until/resetsAt，保留有效 Credits 数值。
+- 新增真实解析器及额度读取器回归测试，覆盖超大数字、数字字符串和 Number.MAX_VALUE；正常 ISO/epoch 既有测试保持通过。
+- 验证：106 个单测、68 项静态自查。
+
 ## 1.0.13
 
 第十三轮全面自检（工具调用收尾语义），修 1 项：
