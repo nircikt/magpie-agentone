@@ -1,10 +1,71 @@
 import { MODEL_ID, SSE_IDLE_TIMEOUT_MS } from "./constants.mjs"
 
-const MODEL_FIELD_RE = /"model"\s*:\s*"[^"]*"/g
+// 0.1.24: 原先 `/"model"\s*:\s*"[^"]*"/g` 会把**行内每一处** model 都改掉。
+// 行里合法出现 `"model"` 的地方不止顶层字段：
+//   - tool_calls 的 arguments（模型路由工具、模型比较工具的参数就长这样）
+//   - delta.content 里的代码/JSON 片段（用户可见，改了就成错答案）
+//   - echo 回去的请求体
+// 实测后果是工具调用参数被悄悄改写（宿主执行错的模型 id）、代码块里出现假 model。
+// 现在只改「根对象这一层」的 model 值：按字符串/转义/括号深度扫描定位字段值区间，
+// 其余位置原样保留（仍然不整帧重序列化，浮点与键序都不动）。
+const MODEL_KEY = '"model"'
+
+/** 找根对象（深度 1）里 model 的值区间 [start, end)；找不到返回 null。 */
+export function modelFieldSpan(line) {
+  const text = String(line ?? "")
+  if (!text.includes(MODEL_KEY)) return null
+  let depth = 0
+  let inString = false
+  let escaped = false
+  let rootStart = -1
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]
+    if (inString) {
+      if (escaped) escaped = false
+      else if (ch === "\\") escaped = true
+      else if (ch === '"') inString = false
+      continue
+    }
+    if (ch === '"') {
+      // 深度 1 且紧跟在键位置上的 "model"
+      if (depth === 1 && rootStart < 0 && text.startsWith(MODEL_KEY, i)) {
+        let j = i + MODEL_KEY.length
+        while (j < text.length && /\s/.test(text[j])) j += 1
+        if (text[j] === ":") {
+          j += 1
+          while (j < text.length && /\s/.test(text[j])) j += 1
+          if (text[j] === '"') {
+            const valueStart = j
+            j += 1
+            let esc = false
+            while (j < text.length) {
+              const c = text[j]
+              if (esc) { esc = false; j += 1; continue }
+              if (c === "\\") { esc = true; j += 1; continue }
+              if (c === '"') { return [valueStart, j + 1]; }
+              j += 1
+            }
+            return null
+          }
+        }
+      }
+      inString = true
+      continue
+    }
+    if (ch === "{" || ch === "[") depth += 1
+    else if (ch === "}" || ch === "]") depth -= 1
+  }
+  return null
+}
 
 export function rewriteModelLine(line) {
-  if (typeof line !== "string" || !line.includes('"model"')) return line
-  return line.replace(MODEL_FIELD_RE, `"model":"${MODEL_ID}"`)
+  if (typeof line !== "string" || !line.includes(MODEL_KEY)) return line
+  const span = modelFieldSpan(line)
+  if (!span) return line
+  const [start, end] = span
+  const quoted = `"${MODEL_ID}"`
+  if (line.slice(start, end) === quoted) return line
+  return `${line.slice(0, start)}${quoted}${line.slice(end)}`
 }
 
 /** 注释帧（`: keepalive`）与空行不算正文，不能用来重置看门狗。 */

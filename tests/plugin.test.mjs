@@ -126,7 +126,11 @@ test("relay：请求侧模型改写 + stream_options 注入", () => {
 })
 
 test("relay：SSE 响应按 content-type 分路并做 model 归一", async () => {
-  const body = 'id":"1","model":"meta/muse-ember-1.1","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}\n\]\n\n'
+  // 0.1.24：原 fixture 是 `id":"1",...`（缺 `data: {"`、尾巴多一个 `\]`），
+  // 整行不是合法 JSON。旧的全行正则照样能替换，所以没人发现；改成按深度定位
+  // 根对象 model 之后这种残行必须原样透传（见下面的断言），fixture 补成真帧。
+  const frame = 'data: {"id":"1","model":"meta/muse-ember-1.1","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}'
+  const body = `${frame}\n\n`
   const res = new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } })
   const out = await normalizeResponse(res, { stream: true })
   assert.equal(out.headers.get("content-type"), "text/event-stream; charset=utf-8")
