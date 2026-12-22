@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs"
+import { createHash } from "node:crypto"
 
 import {
   BASE,
@@ -49,6 +50,13 @@ function guard(fn) {
 export const AgentOneProviderPlugin = async (_context = {}, options = {}) => {
   const fetchImpl = typeof options?.fetch === "function" ? options.fetch : globalThis.fetch
   const now = typeof options?.now === "function" ? options.now : () => Date.now()
+  // 仅供确定性测试缩短等待；只能往下调，不能放宽生产预算。
+  const refreshBudgetMs = Number.isFinite(options?.refreshBudgetMs) && options.refreshBudgetMs > 0
+    ? Math.min(REFRESH_BUDGET_MS, options.refreshBudgetMs)
+    : REFRESH_BUDGET_MS
+  const refreshVerifyTimeoutMs = Number.isFinite(options?.refreshVerifyTimeoutMs) && options.refreshVerifyTimeoutMs > 0
+    ? Math.min(REFRESH_VERIFY_TIMEOUT_MS, options.refreshVerifyTimeoutMs)
+    : REFRESH_VERIFY_TIMEOUT_MS
 
   const localDeps = {
     platform: options?.platform ?? process.platform,
@@ -180,45 +188,73 @@ export const AgentOneProviderPlugin = async (_context = {}, options = {}) => {
       async refresh(auth) {
         const current = tokenOf(auth)
         if (!current) return undefined
-        const key = `${auth?.uid || auth?.accountId || "default"}:${current.slice(0, 6)}`
+        // 用完整 token 的摘要做单飞键：前 6 字符碰撞会让不同凭据复用同一次续期结果。
+        const key = `${auth?.uid || auth?.accountId || "default"}:${createHash("sha256").update(current).digest("hex").slice(0, 24)}`
         if (refreshLocks.has(key)) return refreshLocks.get(key)
 
         const job = (async () => {
           const controller = new AbortController()
           let budgetTimer
+          // 续期没有进展时必须让宿主看见失败。只有明确终局才带 signIn:"expired"；
+          // 其余失败保留原凭据，由宿主按退避重试，绝不把误判写成过期。
+          const refuse = (code, message, extra = {}) => new AgentOneError(code, message, { refreshOutcome: true, ...extra })
+          const expired = () => refuse(CODES.UNAUTHORIZED, "AgentOne 登录已失效，请重新登录", { signIn: "expired" })
           const work = (async () => {
-            const found = await importLocalToken({ ...localDeps, signal: controller.signal })
-            if (!found.token) return undefined
-            const session = await verifySession(found.token, { fetchImpl, timeout: REFRESH_VERIFY_TIMEOUT_MS, signal: controller.signal })
-            if (!session.ok) return undefined
+            // 续期必须读取此刻的本机候选；不能拿用户重新登录前的 30 秒缓存覆盖新凭据。
+            const found = await importLocalToken({ ...localDeps, windowsCache: false, signal: controller.signal })
+            if (!found.token) {
+              throw refuse(CODES.LOCAL_NOT_FOUND, "本机没有找到可续期的 AgentOne 登录候选；原登录已保留，请重新登录或更新桌面端后重试")
+            }
+            const session = await verifySession(found.token, { fetchImpl, timeout: refreshVerifyTimeoutMs, signal: controller.signal })
+            if (!session.ok) {
+              if (session.reason === CODES.UNAUTHORIZED) throw expired()
+              throw refuse(CODES.UPSTREAM, "AgentOne 暂时无法完成续期校验；原登录已保留，请稍后重试")
+            }
             const who = renewalRecord(found.token, session.session, session.user)
             const storedUid = typeof auth?.uid === "string" ? auth.uid.trim() : ""
             const storedAccount = typeof auth?.accountId === "string" ? auth.accountId.trim() : ""
-            if (storedUid && who.uid && storedUid !== who.uid) return undefined
-            if (!storedUid && storedAccount && who.accountId && storedAccount !== who.accountId) return undefined
+            if ((storedUid && storedUid !== who.uid) ||
+                (!storedUid && storedAccount && storedAccount !== who.accountId)) {
+              throw refuse(CODES.UPSTREAM, "本机候选与本机已保存登录的账号不一致，本次未更新；原登录已保留")
+            }
+            if (!Number.isFinite(who.expires) || who.expires <= now()) {
+              throw refuse(CODES.UPSTREAM, "续期校验没有给出仍然有效的有效期，本次未更新；原登录已保留")
+            }
             // 同串也要续：better-auth 会滑动延长服务端有效期，沿用旧 expires 会让
             // 仍然有效的账号在 refreshLead 窗口里被反复续期、最后被判过期。
             if (found.token === current) {
-              if (!who.expires) return undefined
               const storedExpires = Number(auth?.expires)
-              if (Number.isFinite(storedExpires) && who.expires <= storedExpires) return undefined
+              if (Number.isFinite(storedExpires) && who.expires <= storedExpires) {
+                throw refuse(CODES.UPSTREAM, "本机候选仍是同一个 token，且有效期没有变晚，本次未更新；原登录已保留")
+              }
             }
             return who
-          })().catch(() => undefined)
+          })().catch((error) => {
+            // 宿主日志会记录 message：这里只放行自己写的脱敏说明，底层响应、
+            // 网络异常和任何候选 token 都不透传。
+            if (error?.refreshOutcome === true) throw error
+            if (error?.code === CODES.TIMEOUT) {
+              throw refuse(CODES.TIMEOUT, "AgentOne 续期校验超时，本次未更新；原登录已保留，请稍后重试")
+            }
+            if (error?.code === CODES.NETWORK) {
+              throw refuse(CODES.NETWORK, "AgentOne 续期校验暂时无法连接，本次未更新；原登录已保留，请稍后重试")
+            }
+            throw refuse(CODES.UPSTREAM, "AgentOne 暂时无法完成续期，本次未更新；原登录已保留，请稍后重试")
+          })
           // 宿主只等 15s：本机读取 + 网络校验必须有总预算，超时保持原凭据。
-          const budget = new Promise((resolve) => {
+          const budget = new Promise((_, reject) => {
             budgetTimer = setTimeout(() => {
               // 预算到点就掐掉在跑的本机读取/校验，别留孤儿子进程。
               controller.abort(new Error("refresh budget"))
-              resolve(undefined)
-            }, REFRESH_BUDGET_MS)
+              reject(refuse(CODES.TIMEOUT, "AgentOne 续期超过时间预算，本次未更新；原登录已保留，请稍后重试"))
+            }, refreshBudgetMs)
           })
           try {
             return await Promise.race([work, budget])
           } finally {
             clearTimeout(budgetTimer)
             // 锁要等工作真正收尾再放：否则预算一返回，下一次 refresh 会并发再 spawn 一个子进程。
-            void work.finally(() => refreshLocks.delete(key))
+            void work.finally(() => refreshLocks.delete(key)).catch(() => {})
           }
         })()
 
@@ -279,5 +315,3 @@ export const AgentOneProviderPlugin = async (_context = {}, options = {}) => {
 }
 
 export default AgentOneProviderPlugin
-
-

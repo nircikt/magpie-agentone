@@ -185,6 +185,12 @@ export function createUsageReader({
           remember(token, result, false)
           return result
         }
+        // 与 get-session 校验同口径：合法 HTTP 200 JSON null 是明确的无会话答复。
+        if (res.status === 200 && res.jsonParsed === true && res.json === null) {
+          result = { windows: [], error: "AgentOne 登录已失效，请重新登录", signIn: "expired" }
+          remember(token, result, false)
+          return result
+        }
         if (!res.ok || !res.json) {
           result = { windows: [], error: `读取额度失败：HTTP ${res.status}`, signIn: "kept" }
           remember(token, result, false)

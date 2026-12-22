@@ -221,7 +221,9 @@ check("refresh 有总预算", () => {
   assert(budget > 0 && budget < 15_000, "refresh 预算必须短于宿主 15s 等待")
   const source = read("index.mjs")
   assert(source.includes("Promise.race([work, budget])"), "refresh 没有总预算 race")
-  assert(source.includes("timeout: REFRESH_VERIFY_TIMEOUT_MS"), "续期校验仍用 20s 通用超时")
+  assert(source.includes("timeout: refreshVerifyTimeoutMs"), "续期校验仍用 20s 通用超时")
+  assert(source.includes("Math.min(REFRESH_VERIFY_TIMEOUT_MS, options.refreshVerifyTimeoutMs)"), "测试注入不得放宽 10s 校验超时")
+  assert(source.includes("Math.min(REFRESH_BUDGET_MS, options.refreshBudgetMs)"), "测试注入不得放宽总预算")
   return `${budget}ms 预算 + 10s 校验`
 })
 
@@ -423,12 +425,13 @@ check("设备码请求压在秒回预算内", () => {
   return "≤3s + 可读超时"
 })
 
-check("只有 401 判登录失效（200 空体不算）", () => {
+check("401 或合法 JSON null 判失效；200 空体/坏 JSON 不算", () => {
   const source = read("src/session.mjs")
-  const tail = source.slice(source.indexOf("if (res.status === 200) {", source.indexOf("if (res.status === 403)")))
-  assert(tail.includes("CODES.UPSTREAM"), "200 空体仍被判 unauthorized")
+  assert(source.includes("if (res.status === 200 && res.jsonParsed === true && res.json === null)"), "明确的无会话答复被当成上游故障")
+  assert(source.includes("return { ok: false, status: 200, reason: CODES.UNAUTHORIZED"), "合法 null 没判失效")
+  assert(source.includes("if (res.status === 200) return { ok: false, status: 200, reason: CODES.UPSTREAM"), "200 空体/坏 JSON 没保留为上游异常")
   assert(read("index.mjs").includes("校验响应不完整（HTTP 200"), "登录失败文案没区分插页")
-  return "200 空体 → upstream"
+  return "显式 null / 401 → unauthorized；空体、坏 JSON → upstream"
 })
 
 check("续期：同串滑动延长要回写，预算到点掐孤儿", () => {

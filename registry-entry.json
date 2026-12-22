@@ -1,6 +1,6 @@
 {
   "name": "AgentOne",
-  "description": "AgentOne provider for magpie with browser login, local credential import, one auto-routing model and credits usage.",
+  "description": "AgentOne provider for magpie with browser login, local credential import, visible renewal status, one auto-routing model and credits usage.",
   "providers": {
     "agentone": {
       "id": "agentone",

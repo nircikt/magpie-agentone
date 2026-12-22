@@ -311,7 +311,7 @@ test("refresh 有总预算，不会拖过宿主 15s 窗口", async () => {
   assert.ok(slow)
   const source=readFileSync(new URL("../index.mjs",import.meta.url),"utf8")
   assert.match(source,/Promise\.race\(\[work, budget\]\)/)
-  assert.match(source,/timeout: REFRESH_VERIFY_TIMEOUT_MS/)
+  assert.match(source,/timeout: refreshVerifyTimeoutMs/)
 })
 
 test("combineSignals 无 AbortSignal.any 时仍传导超时", async () => {
@@ -618,7 +618,7 @@ test("同串 token 但服务端滑动续期：回写更晚的 expires", async ()
   assert.ok(out.expires>Date.now()+6*86400000)
 })
 
-test("同串且有效期没变晚：不写回", async () => {
+test("同串且有效期没变晚：明确非终局失败、不写回、不误标重登", async () => {
   const soon=Date.now()+1800000
   resetLocalCache()
   const plugin=await AgentOneProviderPlugin({},{
@@ -626,7 +626,12 @@ test("同串且有效期没变晚：不写回", async () => {
     run:async()=>({code:0,stdout:`agent-one-web-auth-token.dev.agent-one|${Buffer.from(TOKEN,"utf16le").toString("base64")}`,stderr:""}),
     fetch:async()=>new Response(JSON.stringify({user:{id:"u1"},session:{expiresAt:new Date(soon).toISOString()}}),{status:200,headers:{"content-type":"application/json"}}),
   })
-  assert.equal(await plugin.auth.refresh({access:TOKEN,uid:"u1",expires:Date.now()+3600000}),undefined)
+  await assert.rejects(plugin.auth.refresh({access:TOKEN,uid:"u1",expires:Date.now()+3600000}),error=>{
+    assert.equal(error.code,"upstream_error")
+    assert.equal(error.signIn,undefined)
+    assert.match(error.message,/有效期/)
+    return true
+  })
 })
 
 test("refresh 预算到点掐掉在跑的读取，锁等工作收尾才放", async () => {

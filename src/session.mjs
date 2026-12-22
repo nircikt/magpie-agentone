@@ -27,11 +27,12 @@ export async function verifySession(token, { fetchImpl = globalThis.fetch, origi
   if (res.status === 403) {
     return { ok: false, status: 403, reason: CODES.PROVIDER_ERROR, session, user }
   }
-  if (res.status === 200) {
-    // 200 但正文不是预期 JSON（网关插页/挑战页/半截响应）不是登录终局：
-    // 只有 401 才能判 token 失效，否则一次插页就把好账号打成「请重新登录」。
-    return { ok: false, status: 200, reason: CODES.UPSTREAM, session, user }
+  if (res.status === 200 && res.jsonParsed === true && res.json === null) {
+    // get-session 以合法 JSON null 明确答复"没有会话"（与 usage 的 401 一致）。
+    // 空体、HTML 插页、半截 JSON、缺字段对象没有这句明确答复，仍是上游异常。
+    return { ok: false, status: 200, reason: CODES.UNAUTHORIZED, session, user }
   }
+  if (res.status === 200) return { ok: false, status: 200, reason: CODES.UPSTREAM, session, user }
   return { ok: false, status: res.status, reason: CODES.UPSTREAM, session, user }
 }
 

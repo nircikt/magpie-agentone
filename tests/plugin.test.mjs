@@ -63,13 +63,18 @@ test("登录成功记录：无伪 refresh 字段", () => {
   assert.deepEqual(accountOf({ user, session }).accountId, "a@b.c")
 })
 
-test("get-session 只有 401 判失效；200+空体是上游异常", async () => {
+test("get-session：401 和合法 JSON null 判失效；空体/坏 JSON 仍是上游异常", async () => {
   const token = "A".repeat(32)
-  const nullFetch = fakeFetch(() => jsonResponse(null))
-  const result = await verifySession(token, { fetchImpl: nullFetch })
+  const result = await verifySession(token, { fetchImpl: fakeFetch(() => jsonResponse(null)) })
   assert.equal(result.ok, false)
-  // 200 但没有用户信息（网关插页/挑战页）不是登录终局，不能把好账号打成「请重新登录」。
-  assert.equal(result.reason, "upstream_error")
+  // 合法 JSON null 是明确的无会话答复，和 usage 的 401 一致。
+  assert.equal(result.reason, "unauthorized")
+  // 空体、坏 JSON 或 HTML 插页没有明确否定会话，不能把好账号打成「请重新登录」。
+  for (const body of ["", '{"user":', "<html>gateway</html>"]) {
+    const upstream = await verifySession(token, { fetchImpl: fakeFetch(() => new Response(body, { status: 200 })) })
+    assert.equal(upstream.ok, false)
+    assert.equal(upstream.reason, "upstream_error")
+  }
 
   const unauthorized = await verifySession(token, { fetchImpl: fakeFetch(() => jsonResponse({ error: "no" }, 401)) })
   assert.equal(unauthorized.reason, "unauthorized")
@@ -232,15 +237,20 @@ test("插件装配：六个钩子齐全 / config 未登录给静态模型 / 只�
   assert.deepEqual(noAuth.windows, [])
 })
 
-test("插件 refresh：合并语义返回无 type:success，uid 不一致不续", async () => {
+test("插件 refresh：无候选不再静默返回 undefined，而是脱敏的可见失败", async () => {
   const tokenA = "A".repeat(32)
   const tokenB = "B".repeat(32)
   const plugin = await AgentOneProviderPlugin({
     platform: "linux",
     run: async () => ({ code: 1, stdout: "", stderr: "" }),
   })
-  const noHit = await plugin.auth.refresh({ access: tokenA, uid: "u1" })
-  assert.equal(noHit, undefined)
+  const noHit = plugin.auth.refresh({ access: tokenA, uid: "u1" })
+  await assert.rejects(noHit, (error) => {
+    assert.equal(error.code, "local_token_not_found")
+    assert.equal(error.signIn, undefined)
+    assert.doesNotMatch(error.message, /A{8}|undefined/)
+    return true
+  })
 })
 
 test("插件错误对象格式稳定", () => {
@@ -248,4 +258,3 @@ test("插件错误对象格式稳定", () => {
   assert.equal(err.name, "AgentOneError")
   assert.equal(err.code, "x")
 })
-

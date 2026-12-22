@@ -1,7 +1,7 @@
 {
   "name": "@nircikt/magpie-agentone",
-  "version": "1.0.25",
-  "description": "AgentOne provider for magpie with browser login, local credential import, one auto-routing model and credits usage.",
+  "version": "1.0.26",
+  "description": "AgentOne provider for magpie with browser login, local credential import, visible renewal status, one auto-routing model and credits usage.",
   "type": "module",
   "main": "./index.mjs",
   "exports": "./index.mjs",

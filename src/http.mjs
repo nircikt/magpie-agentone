@@ -141,14 +141,18 @@ async function once(url, { method, body, token, headers, timeout, fetchImpl, sig
   }
 
   let json = null
-  if (text) {
+  // JSON null 是合法的会话答复（未登录），与空体/HTML/坏 JSON 的解析失败不同。
+  // json 仍保持旧形状；jsonParsed 是给会话校验用的成功标记。
+  let jsonParsed = false
+  if (text.trim()) {
     try {
       json = JSON.parse(text)
+      jsonParsed = true
     } catch {
       json = null
     }
   }
-  return { status: res.status, ok: res.ok, headers: res.headers, json, text }
+  return { status: res.status, ok: res.ok, headers: res.headers, json, jsonParsed, text }
 }
 
 async function safeText(res) {

@@ -134,7 +134,8 @@ export async function importLocalToken({
       const before = notes.length
       const hit = await fromWindowsCredential(exec, notes, env, inner)
       if (hit) {
-        storeWindowsCache(now, hit)
+        // 续期要求读取当前候选（windowsCache:false）；迟到的旧读取也不得污染手工登录的短缓存。
+        if (windowsCache) storeWindowsCache(now, hit)
         return hit
       }
       // 被取消/超预算而没找到，不是「本机真的没有」：写进 miss 缓存会让接下来 30s 的
@@ -417,4 +418,3 @@ function trimError(stderr) {
   const text = String(stderr ?? "").trim().replace(/\s+/g, " ")
   return text ? ` · ${text.slice(0, 160)}` : ""
 }
-
